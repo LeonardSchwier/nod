@@ -58,7 +58,7 @@ async function toastRows() {
     const db = new DatabaseSync(join(copy, 'wpndatabase.db'), { readOnly: true });
     const rows = db
       .prepare(
-        'SELECT h.PrimaryId AS handler, n.Payload AS payload, n.ArrivalTime AS arrival, n.Type AS type FROM Notification n JOIN NotificationHandler h ON h.RecordId = n.HandlerId ORDER BY n.ArrivalTime',
+        'SELECT h.PrimaryId AS handler, n.Payload AS payload, CAST(n.ArrivalTime AS TEXT) AS arrival, n.Type AS type FROM Notification n JOIN NotificationHandler h ON h.RecordId = n.HandlerId ORDER BY n.Id',
       )
       .all()
       .map((row) => ({
@@ -127,6 +127,15 @@ async function advance(page, until, { notNowOnNotifications = false } = {}) {
     if (until(state)) return seen;
     if (!state.url.includes('/onboarding')) return seen;
     const enabled = state.buttons.filter((b) => !b.endsWith('[disabled]'));
+    if (state.step === 'brain' && !enabled.includes('Continue')) {
+      if (++stuck > 60)
+        throw new Error(
+          `AI provider step never enabled Continue: ${JSON.stringify(state).slice(0, 900)}`,
+        );
+      if (stuck % 20 === 0) log('model connect retry', await connectModel());
+      await wait(1000);
+      continue;
+    }
     let choice = prefer.find(
       (name) =>
         enabled.includes(name) &&
@@ -177,6 +186,8 @@ const fake = spawn(process.execPath, [join(here, 'fake-model.mjs')], {
 fake.stdout.on('data', (data) => process.stdout.write(`[fake-model] ${data}`));
 
 facts.shortcut = await ps('shortcut-info');
+facts.dndAtStart = await ps('dnd', 'off');
+log('do not disturb', facts.dndAtStart);
 log('shortcut', facts.shortcut);
 facts.toastRowsAtStart = (await toastRows()).length;
 
@@ -215,6 +226,7 @@ await phase('first launch reaches onboarding', async () => {
       }
       p.close();
     }
+    await ps('close-wsl-welcome');
     await wait(3000);
   }
   if (!page) throw new Error(`Engine onboarding never opened. Last setup state: ${last}`);
@@ -226,18 +238,34 @@ if (!page) {
   process.exit(1);
 }
 
-await phase('connect synthetic model', async () => {
-  await page.waitFor('document.readyState === "complete"', 60_000);
-  const status = await page.evaluate(
-    `fetch('/api/models/endpoints', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ url: 'http://127.0.0.1:11999/v1' }) }).then((r) => r.status)`,
+async function connectModel() {
+  await page.waitFor(
+    `location.protocol === 'http:' && document.readyState === 'complete' && Boolean(document.querySelector('[data-step]'))`,
+    120_000,
+    'engine page ready',
   );
+  let status = 0;
+  for (let attempt = 0; attempt < 5 && status !== 200; attempt++) {
+    status = await page
+      .evaluate(
+        `fetch(location.origin + '/api/models/endpoints', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ url: 'http://127.0.0.1:11999/v1' }) }).then((r) => r.status)`,
+      )
+      .catch((error) => (log('model connect', error.message.slice(0, 200)), 0));
+    if (status !== 200) await wait(3000);
+  }
+  return status;
+}
+
+await phase('connect synthetic model', async () => {
+  const status = await connectModel();
   const quiet = await page.evaluate(
-    `fetch('/api/preferences', { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ quietHoursEnabled: false }) }).then(async (r) => r.status + ' ' + (await r.text()).slice(0, 200))`,
+    `fetch(location.origin + '/api/preferences', { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ quietHoursEnabled: false }) }).then(async (r) => r.status + ' ' + (await r.text()).slice(0, 200))`,
   );
   check('connect synthetic model', status === 200, `endpoint ${status}; quiet hours off: ${quiet}`);
 });
 
 await phase('Windows step appears in setup', async () => {
+  log(await ps('close-wsl-welcome'));
   const seen = await advance(page, (s) => s.step === 'notifications');
   facts.stepsToNotifications = seen;
   await page.waitFor(
@@ -252,6 +280,8 @@ await phase('Windows step appears in setup', async () => {
     return { platform: navigator.platform, bannerPlatform: banner?.getAttribute('data-platform') ?? null, font: banner ? getComputedStyle(banner).fontFamily : null, progress, note: document.querySelector('.ob-notify-note')?.textContent ?? null, text: document.querySelector('.ob-notifications')?.innerText ?? null };
   })()`);
   facts.stepInfo = info;
+  log(await ps('close-wsl-welcome'));
+  await wait(500);
   await page.shot('a10-step-light');
   await desktopShot('a10-desktop');
   check(
@@ -281,6 +311,7 @@ await phase('step in dark mode and narrow window', async () => {
 
 await phase('runner can show a control toast', async () => {
   const before = (await toastRows()).length;
+  facts.dndBeforeControl = await ps('dnd', 'off');
   log('control toast', await ps('control-toast'));
   await wait(2000);
   await desktopShot('a13-control-toast');
@@ -309,6 +340,7 @@ await phase('Turn on saves and shows a real Windows notification', async () => {
     shots.push({ ms, result: await desktopShot(name) });
   }
   const uia = await ps('toasts', 'Notifications are on');
+  facts.centerAfterTurnOn = await ps('dnd', join(out, 'a14-center.png'));
   const after = await settings(page);
   const state = await page.state();
   const rows = await toastRows();
@@ -426,6 +458,7 @@ await phase('reply notification while minimised, click opens Nod', async () => {
     nod.length > 0 && /silent="true"/.test(nod[0].payload),
     nod[0]?.payload ?? '',
   );
+  facts.toastsBeforeClick = await ps('toasts', 'synthetic reply');
   const clicked = await ps('click-toast', 'synthetic reply');
   log('click toast', clicked);
   await wait(3000);

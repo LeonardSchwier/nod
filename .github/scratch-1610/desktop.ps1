@@ -12,8 +12,32 @@ public static class Win {
   [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
   [DllImport("user32.dll")] public static extern void mouse_event(uint flags, uint dx, uint dy, uint data, UIntPtr extra);
   [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
+  [DllImport("user32.dll")] public static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);
 }
 '@
+
+function Press-Keys([byte[]]$keys) {
+  foreach ($k in $keys) { [Win]::keybd_event($k, 0, 0, [UIntPtr]::Zero) }
+  Start-Sleep -Milliseconds 80
+  [array]::Reverse($keys)
+  foreach ($k in $keys) { [Win]::keybd_event($k, 0, 2, [UIntPtr]::Zero) }
+}
+
+function Find-Named([string]$pattern) {
+  $root = [System.Windows.Automation.AutomationElement]::RootElement
+  $all = $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
+  foreach ($e in $all) { try { if ($e.Current.Name -match $pattern -and $e.Current.BoundingRectangle.Width -gt 0) { return $e } } catch {} }
+  return $null
+}
+
+function Save-Screen([string]$path) {
+  $bounds = [System.Windows.Forms.SystemInformation]::VirtualScreen
+  $bitmap = New-Object System.Drawing.Bitmap($bounds.Width, $bounds.Height)
+  $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
+  $graphics.CopyFromScreen($bounds.Left, $bounds.Top, 0, 0, $bitmap.Size)
+  $bitmap.Save($path, [System.Drawing.Imaging.ImageFormat]::Png)
+  $graphics.Dispose(); $bitmap.Dispose()
+}
 
 function Nod-Windows {
   Get-Process nod -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne [IntPtr]::Zero }
@@ -28,6 +52,29 @@ switch ($Command) {
     $bitmap.Save($Arg, [System.Drawing.Imaging.ImageFormat]::Png)
     $graphics.Dispose(); $bitmap.Dispose()
     "{""width"":$($bounds.Width),""height"":$($bounds.Height)}"
+  }
+  'close-wsl-welcome' {
+    $closed = @(Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowTitle -like '*Windows Subsystem for Linux*' -or $_.ProcessName -like 'wslsettings*' })
+    $closed | Stop-Process -Force -ErrorAction SilentlyContinue
+    "closed $($closed.Count)"
+  }
+  'dnd' {
+    Press-Keys @(0x5B, 0x4E)
+    Start-Sleep -Milliseconds 1800
+    $toggle = Find-Named '^Do not disturb'
+    $before = 'missing'; $after = 'missing'
+    if ($toggle) {
+      try {
+        $pattern = $toggle.GetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern)
+        $before = "$($pattern.Current.ToggleState)"
+        if ($Arg -eq 'off' -and $pattern.Current.ToggleState -eq 'On') { $pattern.Toggle(); Start-Sleep -Milliseconds 600 }
+        $after = "$($pattern.Current.ToggleState)"
+      } catch { $before = "no toggle pattern: $($toggle.Current.ControlType.ProgrammaticName) $($_.Exception.Message)" }
+    }
+    if ($Arg -like '*.png') { Save-Screen $Arg }
+    Press-Keys @(0x1B)
+    Start-Sleep -Milliseconds 500
+    "dnd before=$before after=$after name='$($toggle.Current.Name)'"
   }
   'control-toast' {
     [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null
@@ -79,6 +126,7 @@ switch ($Command) {
   'click-toast' {
     $root = [System.Windows.Automation.AutomationElement]::RootElement
     $deadline = [DateTime]::UtcNow.AddSeconds(15)
+    $opened = $false
     do {
       $all = $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
       foreach ($e in $all) {
@@ -89,13 +137,15 @@ switch ($Command) {
             [Win]::SetCursorPos($x, $y) | Out-Null
             [Win]::mouse_event(0x0002, 0, 0, 0, [UIntPtr]::Zero)
             [Win]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero)
-            "clicked $($e.Current.ClassName) '$($e.Current.Name)' at $x,$y"
+            "clicked $($e.Current.ClassName) '$($e.Current.Name)' at $x,$y (center opened: $opened)"
             return
           }
         } catch {}
       }
       Start-Sleep -Milliseconds 500
+      if (-not $opened -and [DateTime]::UtcNow -gt $deadline.AddSeconds(-10)) { Press-Keys @(0x5B, 0x4E); $opened = $true; Start-Sleep -Milliseconds 1500 }
     } while ([DateTime]::UtcNow -lt $deadline)
+    if ($opened) { Press-Keys @(0x1B) }
     'not found'
   }
   default { throw "Unknown command $Command" }
