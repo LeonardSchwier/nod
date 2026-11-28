@@ -395,6 +395,71 @@ function ChannelCard({
   );
 }
 
+function SignalCard({
+  live,
+}: {
+  live?: {
+    status: string;
+    missing?: string[];
+    available?: boolean;
+    error?: string;
+    lastMessageAt?: string | null;
+  };
+}) {
+  const configured = live?.status === 'configured';
+  const status: keyof typeof channelStatus | null = !live
+    ? null
+    : !configured
+      ? 'needs-setup'
+      : live.error
+        ? 'connection-failed'
+        : live.available === false
+          ? 'connecting'
+          : null;
+  return (
+    <IntegrationCard
+      id="channel-signal"
+      className="channel-option"
+      name="Signal"
+      logo={<img src="/logos/signal.svg" alt="" width={24} height={24} />}
+      description="Chat with Nod in Signal through signal-cli."
+      detail={
+        live
+          ? [
+              'Managed by your server.',
+              live.missing?.length ? `Check ${live.missing.join(', ')}.` : '',
+              live.error ||
+                (configured && live.lastMessageAt !== undefined
+                  ? live.lastMessageAt
+                    ? `Last message from you: ${formatDateTime(live.lastMessageAt)}.`
+                    : 'No message from you yet.'
+                  : ''),
+            ]
+              .filter(Boolean)
+              .join(' ')
+          : 'Set up in your server configuration.'
+      }
+      badge={
+        status && (
+          <span className="channel-chip" data-status={status}>
+            {channelStatus[status]}
+          </span>
+        )
+      }
+      actions={
+        live ? undefined : (
+          <Button variant="outline" size="sm" asChild>
+            <a href="https://nod.n8n.io/docs/use/channels/#signal" target="_blank" rel="noreferrer">
+              Setup guide
+              <ExternalLink size={16} aria-hidden="true" />
+            </a>
+          </Button>
+        )
+      }
+    />
+  );
+}
+
 export function Channels() {
   const [editing, setEditing] = useState<ChannelProvider | null>(null);
   const {
@@ -461,6 +526,8 @@ export function Channels() {
         ].join(':');
   const connected = channels.filter((channel) => channel.connected);
   const available = channels.filter((channel) => !channel.connected);
+  const signalLive = data?.channels.find((item) => item.provider === 'signal');
+  const signalCard = <SignalCard live={signalLive} />;
   useEffect(() => {
     if (telegramStage)
       document
@@ -563,7 +630,7 @@ export function Channels() {
     !whatsappCloud &&
     (editing === 'telegram' ? telegramStatus.paired : selected.setup.mode !== 'linked'),
   );
-  function cards(items: typeof channels) {
+  function cards(items: typeof channels, extra?: React.ReactNode) {
     return (
       <div className="channel-options">
         {items.map((channel) => (
@@ -581,6 +648,7 @@ export function Channels() {
             }}
           />
         ))}
+        {extra}
       </div>
     );
   }
@@ -611,16 +679,18 @@ export function Channels() {
         ) : null
       ) : (
         <>
-          {connected.length > 0 && (
+          {(connected.length > 0 || signalLive) && (
             <section className="channels-group" aria-labelledby="channels-connected">
               <h2 id="channels-connected">Your channels</h2>
-              {cards(connected)}
+              {cards(connected, signalLive && signalCard)}
             </section>
           )}
-          {available.length > 0 && (
+          {(available.length > 0 || !signalLive) && (
             <section className="channels-group" aria-labelledby="channels-available">
-              <h2 id="channels-available">{connected.length ? 'More' : 'Available'}</h2>
-              {cards(available)}
+              <h2 id="channels-available">
+                {connected.length || signalLive ? 'More' : 'Available'}
+              </h2>
+              {cards(available, !signalLive && signalCard)}
             </section>
           )}
         </>
