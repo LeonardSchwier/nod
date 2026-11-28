@@ -1,13 +1,13 @@
 ---
-title: Telegram and WhatsApp
-description: Chat with Nod from Telegram or WhatsApp, set up each channel, and finish private steps such as sign-in and payments in the Nod app.
+title: Telegram, WhatsApp and Signal
+description: Chat with Nod from Telegram, WhatsApp or Signal, set up each channel, and finish private steps such as sign-in and payments in the Nod app.
 sidebar:
   order: 7
 ---
 
 import { Steps, TabItem, Tabs } from '@astrojs/starlight/components';
 
-You can chat with Nod from Telegram or WhatsApp. It's the same conversation, memory and tasks as in the Nod app.
+You can chat with Nod from Telegram, WhatsApp or Signal. It's the same conversation, memory and tasks as in the Nod app.
 
 With the desktop app's local assistant, channels reply only while Nod is on, on an awake computer with an internet connection and the channel connected. Closing the window keeps Nod on. While a channel is connected and the computer is plugged in, [Keep this computer awake when plugged in](/get-started/install-desktop/#keep-your-computer-awake) stops it from sleeping when it's left idle. Turning off Nod or sleeping the computer stops live replies. Messages sent while Nod is stopped may arrive after it restarts and reconnects, but Nod does not read old WhatsApp history. If no reply appears, send the message again.
 
@@ -106,6 +106,41 @@ On a source install or self-hosted server, set the `TELEGRAM_*` or `WHATSAPP_*` 
 To configure and pair the channel in the app, clear all its environment variables and apply the configuration again. This restores any configuration previously saved through **Channels**.
 
 </details>
+
+## Signal
+
+Nod talks to Signal through [signal-cli](https://github.com/AsamK/signal-cli), an unofficial Signal client, running as a local daemon. Nod reads new messages from its event stream and sends replies, typing status and reactions through its JSON-RPC interface. Signal is set up on a source install or self-hosted server, not in **Channels**. The **Channels** page shows its status.
+
+You can use Signal in two ways:
+
+- **Note to Self.** Link signal-cli to your own Signal account and write to Nod in **Note to Self**. Leave `SIGNAL_ALLOWED_NUMBER` empty. Nod ignores your chats with other people.
+- **A separate number.** Register signal-cli with its own number and write to it from your phone. Set `SIGNAL_ALLOWED_NUMBER` to your number. Nod ignores everyone else.
+
+Nod ignores group chats and edited messages. Replies keep bold, italic, strikethrough and code formatting.
+
+<Steps>
+
+1. Install [signal-cli](https://github.com/AsamK/signal-cli#installation). It needs Java 21 or newer, or use its native build.
+
+2. Link it to your account, or register a separate number by following the signal-cli instructions. To link, run this, then open Signal on your phone, go to **Settings** > **Linked devices** > **Link new device**, and scan the link it prints as a QR code:
+
+   ```sh title="Terminal"
+   signal-cli link -n "Nod"
+   ```
+
+3. Start the daemon on the same computer as Nod. Keep it on `127.0.0.1`: anyone who can reach it can send messages as your account.
+
+   ```sh title="Terminal"
+   signal-cli --account +15551234567 daemon --http 127.0.0.1:8080
+   ```
+
+4. Set `SIGNAL_HTTP_URL=http://127.0.0.1:8080` and `SIGNAL_ACCOUNT=+15551234567` in [Configuration](/deploy/configuration/#channels). For a separate number, also set `SIGNAL_ALLOWED_NUMBER`. Then [apply the configuration](/deploy/configuration/#apply-configuration-changes).
+
+5. Send Nod a message in Signal.
+
+</Steps>
+
+Run only one program per Signal account that reads from signal-cli, or messages may go to the other program. If signal-cli stops, Nod shows **Connection failed** with the reason and connects again on its own, waiting up to a minute between tries. If the event stream goes quiet for two minutes, Nod checks the daemon and reconnects if it doesn't answer. Signal accepts files up to 100 MB.
 
 ## Files and voice messages
 

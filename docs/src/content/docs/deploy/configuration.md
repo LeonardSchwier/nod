@@ -151,10 +151,16 @@ Set `TELEGRAM_ENABLED=false` or `WHATSAPP_ENABLED=false` to disable a channel ex
 | `WHATSAPP_PHONE_NUMBER_ID`      | The ID of the business sender number.                                                                                                                              | Empty                                   |
 | `WHATSAPP_VERIFY_TOKEN`         | The token Meta sends when it verifies the webhook.                                                                                                                 | Empty                                   |
 | `WHATSAPP_ALLOWED_NUMBER`       | Your personal number, with country code, 7 to 15 digits. Required for Cloud API. With `linked`, a second phone that can write to Nod besides **Message yourself**. | Empty                                   |
+| `SIGNAL_ENABLED`                | `true` enables Signal; `false` disables it.                                                                                                                        | Unset; follows supplied configuration   |
+| `SIGNAL_HTTP_URL`               | The address of the signal-cli HTTP daemon, such as `http://127.0.0.1:8080`.                                                                                        | Empty                                   |
+| `SIGNAL_ACCOUNT`                | The Signal number signal-cli uses, in international format, such as `+15551234567`.                                                                                | Empty                                   |
+| `SIGNAL_ALLOWED_NUMBER`         | The only other Signal number Nod answers, in international format. Leave it empty to chat through **Note to Self** on `SIGNAL_ACCOUNT`.                            | Empty                                   |
 
 For QR setup, use **Channels** to scan the code. The `linked` mode does not use the Meta access token, app secret, business phone number ID or webhook token. The saved device keys stay encrypted in the database. See [WhatsApp setup](/use/channels/#set-up-a-channel).
 
 The smallest Telegram configuration needs `TELEGRAM_BOT_TOKEN` and `TELEGRAM_ALLOWED_USER_ID`; it uses polling.
+
+Signal is configured only here, not in **Channels**. The smallest Signal configuration needs `SIGNAL_HTTP_URL` and `SIGNAL_ACCOUNT`. See [Signal setup](/use/channels/#signal).
 
 ### Telegram webhooks
 

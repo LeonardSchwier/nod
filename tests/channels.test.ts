@@ -22,6 +22,8 @@ import {
   type WhatsAppDrop,
 } from '../src/providers/chat-sdk/whatsapp.ts';
 import { combineMessagingTransports } from '../src/providers/chat-sdk/combined.ts';
+import { createSignalTransport } from '../src/providers/chat-sdk/signal.ts';
+import type { InboundReaction } from '../src/ports/messaging.ts';
 import { createChannelSessionStore } from '../src/server/channel-session.ts';
 import { createChannelMedia } from '../src/server/channel-media.ts';
 import { automaticSpeechVoice, createSpeech } from '../src/server/speech.ts';
@@ -6436,3 +6438,307 @@ test(
     assert.deepEqual(seenSignals, [true, true]);
   },
 );
+
+async function fakeSignalCli(t: test.TestContext) {
+  const calls: Array<{ method: string; params: Record<string, unknown> }> = [];
+  const streams = new Set<import('node:http').ServerResponse>();
+  let nextTimestamp = 1_800_000_000_000;
+  let failSend: string | undefined;
+  const server = createServer((request, response) => {
+    const url = new URL(request.url ?? '/', 'http://localhost');
+    if (url.pathname === '/api/v1/check') return response.end('{"versions":{}}');
+    if (url.pathname === '/api/v1/events') {
+      assert.equal(url.searchParams.get('account'), '+15550000001');
+      response.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      response.write(':\n\n');
+      streams.add(response);
+      response.on('close', () => streams.delete(response));
+      return;
+    }
+    let body = '';
+    request.on('data', (chunk) => (body += chunk));
+    request.on('end', () => {
+      const { id, method, params } = JSON.parse(body);
+      calls.push({ method, params });
+      response.setHeader('Content-Type', 'application/json');
+      if (method === 'send' && failSend)
+        return response.end(
+          JSON.stringify({ jsonrpc: '2.0', id, error: { code: -1, message: failSend } }),
+        );
+      const result =
+        method === 'send'
+          ? { timestamp: ++nextTimestamp, results: [{ type: 'SUCCESS' }] }
+          : method === 'getAttachment'
+            ? { data: Buffer.from('fixture bytes').toString('base64') }
+            : {};
+      response.end(JSON.stringify({ jsonrpc: '2.0', id, result }));
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(async () => {
+    for (const stream of streams) stream.destroy();
+    await new Promise((resolve) => server.close(resolve));
+  });
+  const address = server.address() as import('node:net').AddressInfo;
+  return {
+    url: `http://127.0.0.1:${address.port}`,
+    calls,
+    lastSent: () => nextTimestamp,
+    failSend(message?: string) {
+      failSend = message;
+    },
+    async emit(...envelopes: unknown[]) {
+      while (!streams.size) await new Promise((resolve) => setTimeout(resolve, 5));
+      for (const stream of streams)
+        for (const envelope of envelopes)
+          stream.write(`event:receive\ndata:${JSON.stringify({ envelope })}\n\n`);
+    },
+  };
+}
+
+async function drainSignal(
+  transport: MessagingTransport,
+  until: (received: { messages: InboundMessage[]; reactions: InboundReaction[] }) => boolean,
+) {
+  const messages: InboundMessage[] = [];
+  const reactions: InboundReaction[] = [];
+  const deadline = Date.now() + 5000;
+  while (!until({ messages, reactions }) && Date.now() < deadline) {
+    await transport.poll!(
+      async (message) => {
+        messages.push(message);
+      },
+      undefined,
+      async (reaction) => {
+        reactions.push(reaction);
+      },
+    );
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  return { messages, reactions };
+}
+
+test('Signal accepts only the allowed number in private chats and replies through signal-cli', async (t) => {
+  const cli = await fakeSignalCli(t);
+  const transport = createSignalTransport({
+    SIGNAL_HTTP_URL: cli.url,
+    SIGNAL_ACCOUNT: '+15550000001',
+    SIGNAL_ALLOWED_NUMBER: '+15550000002',
+  });
+  t.after(() => transport.close());
+  const [channel] = transport.channels;
+  assert.equal(channel.status, 'configured');
+  assert.equal(channel.accountId, '+15550000001');
+  assert.deepEqual(channel.allowedSenderIds, ['+15550000002']);
+
+  const owner = { sourceNumber: '+15550000002', source: '+15550000002' };
+  const pending = drainSignal(
+    transport,
+    ({ messages, reactions }) => messages.length > 0 && reactions.length > 0,
+  );
+  await cli.emit(
+    { sourceNumber: '+15550000003', dataMessage: { timestamp: 1, message: 'Stranger' } },
+    { ...owner, dataMessage: { timestamp: 2, message: 'Group', groupInfo: { groupId: 'g' } } },
+    {
+      ...owner,
+      syncMessage: {
+        sentMessage: { timestamp: 3, message: 'Elsewhere', destinationNumber: '+15550000004' },
+      },
+    },
+    { ...owner, dataMessage: { timestamp: 4 } },
+    {
+      ...owner,
+      dataMessage: {
+        timestamp: 5,
+        message: ' Fixture request ',
+        quote: { id: 1_700_000_000_000 },
+        attachments: [{ id: 'att-1', contentType: 'image/png', filename: 'a.png', size: 13 }],
+      },
+    },
+    {
+      ...owner,
+      dataMessage: {
+        timestamp: 6,
+        reaction: { emoji: '👍', targetSentTimestamp: 1_700_000_000_000, isRemove: false },
+      },
+    },
+  );
+  const received = await pending;
+
+  assert.deepEqual(
+    received.messages.map(({ attachments, ...message }) => ({
+      ...message,
+      files: attachments?.map(({ name, mimeType, size }) => ({ name, mimeType, size })),
+    })),
+    [
+      {
+        channelId: 'signal',
+        accountId: '+15550000001',
+        senderId: '+15550000002',
+        messageId: '5',
+        threadId: '+15550000002',
+        text: 'Fixture request',
+        replyToMessageId: '1700000000000',
+        sentAt: new Date(5),
+        files: [{ name: 'a.png', mimeType: 'image/png', size: 13 }],
+      },
+    ],
+  );
+  assert.equal(
+    Buffer.from(await received.messages[0].attachments![0].read()).toString(),
+    'fixture bytes',
+  );
+  assert.deepEqual(cli.calls.at(-1), {
+    method: 'getAttachment',
+    params: { account: '+15550000001', id: 'att-1' },
+  });
+  assert.deepEqual(received.reactions, [
+    {
+      channelId: 'signal',
+      accountId: '+15550000001',
+      senderId: '+15550000002',
+      messageId: '1700000000000',
+      reaction: '👍',
+    },
+  ]);
+
+  const target = { channelId: 'signal', accountId: '+15550000001', threadId: '+15550000002' };
+  const bytes = Buffer.from('report');
+  const sent = await transport.post({
+    ...target,
+    text: '**Done** with `report.txt`',
+    replyToMessageId: '5',
+    attachments: [
+      {
+        name: 'report one.txt',
+        mimeType: 'text/plain',
+        size: bytes.length,
+        read: async () => bytes,
+      },
+    ],
+  });
+  assert.equal(sent.id, String(cli.lastSent()));
+  assert.deepEqual(cli.calls.at(-1), {
+    method: 'send',
+    params: {
+      account: '+15550000001',
+      recipient: ['+15550000002'],
+      message: 'Done with report.txt',
+      textStyle: ['0:4:BOLD', '10:10:MONOSPACE'],
+      attachments: [`data:text/plain;filename=report_one.txt;base64,${bytes.toString('base64')}`],
+      quoteTimestamp: 5,
+      quoteAuthor: '+15550000001',
+    },
+  });
+
+  assert.equal(await transport.react!({ ...target, messageId: '5', reaction: '👀' }), 'sent');
+  assert.equal(await transport.react!({ ...target, messageId: '5', reaction: null }), 'sent');
+  assert.deepEqual(
+    cli.calls.slice(-2).map((call) => call.params),
+    [
+      {
+        account: '+15550000001',
+        recipient: ['+15550000002'],
+        emoji: '👀',
+        targetAuthor: '+15550000002',
+        targetTimestamp: 5,
+      },
+      {
+        account: '+15550000001',
+        recipient: ['+15550000002'],
+        emoji: '👀',
+        targetAuthor: '+15550000002',
+        targetTimestamp: 5,
+        remove: true,
+      },
+    ],
+  );
+  await transport.presence!({ ...target, messageId: '5' });
+  assert.deepEqual(cli.calls.at(-1), {
+    method: 'sendTyping',
+    params: { account: '+15550000001', recipient: ['+15550000002'] },
+  });
+
+  await assert.rejects(
+    transport.post({ ...target, threadId: '+15550000003', text: 'Elsewhere' }),
+    /The Signal target is unavailable/,
+  );
+  cli.failSend('Unregistered user "+15550000002"');
+  await assert.rejects(transport.post({ ...target, text: 'Hello' }), (error: Error) => {
+    assert.match(error.message, /^Signal send failed with status 200, code -1: /);
+    assert.doesNotMatch(error.message, /15550000002/);
+    return true;
+  });
+});
+
+test('Signal Note to Self chats with the linked account and ignores its own echoes', async (t) => {
+  const cli = await fakeSignalCli(t);
+  const transport = createSignalTransport({
+    SIGNAL_HTTP_URL: cli.url,
+    SIGNAL_ACCOUNT: '+15550000001',
+  });
+  t.after(() => transport.close());
+  assert.deepEqual(transport.channels[0].allowedSenderIds, ['+15550000001']);
+  const target = { channelId: 'signal', accountId: '+15550000001', threadId: '+15550000001' };
+  await drainSignal(transport, () => transport.channels[0].available === true);
+  const sent = await transport.post({ ...target, text: 'Reply' });
+  assert.deepEqual(cli.calls.at(-1)?.params, {
+    account: '+15550000001',
+    noteToSelf: true,
+    message: 'Reply',
+  });
+  const self = { sourceNumber: '+15550000001' };
+  const sync = (timestamp: number, message: string, destinationNumber = '+15550000001') => ({
+    ...self,
+    syncMessage: { sentMessage: { timestamp, message, destinationNumber } },
+  });
+  const pending = drainSignal(transport, ({ messages }) => messages.length > 0);
+  await cli.emit(
+    sync(Number(sent.id), 'Reply'),
+    sync(7, 'To a friend', '+15550000009'),
+    { ...self, dataMessage: { timestamp: 8, message: 'Direct from self' } },
+    sync(9, 'Fixture note'),
+  );
+  const { messages } = await pending;
+  assert.deepEqual(
+    messages.map(({ senderId, threadId, messageId, text }) => ({
+      senderId,
+      threadId,
+      messageId,
+      text,
+    })),
+    [{ senderId: '+15550000001', threadId: '+15550000001', messageId: '9', text: 'Fixture note' }],
+  );
+  const calls = cli.calls.length;
+  await transport.presence!({ ...target, messageId: '9' });
+  assert.equal(cli.calls.length, calls);
+});
+
+test('Signal reports missing configuration without contacting signal-cli', async () => {
+  const request = test.mock.fn(fetch);
+  const transport = createSignalTransport(
+    { SIGNAL_HTTP_URL: 'not a url', SIGNAL_ACCOUNT: '5550000001', SIGNAL_ALLOWED_NUMBER: '12' },
+    { fetch: request },
+  );
+  assert.deepEqual(
+    transport.channels.map(({ status, missing, allowedSenderIds }) => ({
+      status,
+      missing,
+      allowedSenderIds,
+    })),
+    [
+      {
+        status: 'setup_required',
+        missing: ['SIGNAL_HTTP_URL', 'SIGNAL_ACCOUNT', 'SIGNAL_ALLOWED_NUMBER'],
+        allowedSenderIds: [],
+      },
+    ],
+  );
+  await transport.poll!(async () => {});
+  await assert.rejects(
+    transport.post({ channelId: 'signal', accountId: '', threadId: '', text: 'Hi' }),
+    /The Signal target is unavailable/,
+  );
+  assert.equal(request.mock.callCount(), 0);
+  await transport.close();
+});
