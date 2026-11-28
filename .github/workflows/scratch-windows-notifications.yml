@@ -5,17 +5,55 @@ on:
 permissions:
   contents: read
   actions: read
+env:
+  CI: 'true'
+  NOD_DESKTOP_VERSION: 999.0.0
+  PR_INSTALLER_RUN: '46148590880'
+  BASE_SHA: 9a7b8337bcbea9a53e045fbff9c6d0db72a015e5
 jobs:
-  windows:
+  desktop:
     runs-on: windows-2025
-    timeout-minutes: 75
-    env:
-      CI: 'true'
-      NOD_DESKTOP_VERSION: 999.0.0
-      REUSE_INSTALLER_RUN: ''
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: '24.21.0'
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh run download $env:PR_INSTALLER_RUN --repo $env:GITHUB_REPOSITORY -n nod-installer -D dist/windows
+      - name: Install the PR build
+        run: Start-Process -FilePath dist\windows\nod-Setup-x64.exe -ArgumentList '/S' -Wait
+      - name: Walk setup and notifications
+        env:
+          CDP_PORT: '9222'
+          SHOTS: ${{ github.workspace }}\dist\scratch-shots
+        run: node .github/scratch-1610/flow.mjs
+      - name: Check the web app in Chrome
+        if: always()
+        env:
+          CDP_PORT: '9222'
+          SHOTS: ${{ github.workspace }}\dist\scratch-shots
+        run: node .github/scratch-1610/browser.mjs
+      - if: always()
+        run: Copy-Item "$env:APPDATA\nod\profiles\local\logs\*" dist\scratch-shots -ErrorAction SilentlyContinue
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: shots-desktop
+          path: dist/scratch-shots
+          retention-days: 3
+          if-no-files-found: ignore
+
+  build-base:
+    runs-on: windows-2025
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.BASE_SHA }}
           persist-credentials: false
       - uses: ./.github/actions/setup-node
         with:
@@ -23,62 +61,71 @@ jobs:
             pnpm-lock.yaml
             desktop/pnpm-lock.yaml
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
-        if: env.REUSE_INSTALLER_RUN == ''
         with:
           go-version: '1.26.8'
           cache: false
+      - name: Allow the debugging port in the throwaway base build
+        run: |
+          node -e "const fs=require('fs');const p='desktop/main/main.mjs';let s=fs.readFileSync(p,'utf8');const a=s.indexOf('if (app.isPackaged)\n  for (const name of [');const b=s.indexOf('app.commandLine.removeSwitch(name);\n',a);if(a<0||b<0)throw new Error('switch block not found');s=s.slice(0,a)+s.slice(b+'app.commandLine.removeSwitch(name);\n'.length);s=s.replace('  devTools: !app.isPackaged,\n','  devTools: true,\n');fs.writeFileSync(p,s)"
+          git diff --stat
       - run: pnpm --dir desktop install --frozen-lockfile
-        if: env.REUSE_INSTALLER_RUN == ''
       - run: ./.github/scripts/setup-windows-nsis.ps1
-        if: env.REUSE_INSTALLER_RUN == ''
-      - if: env.REUSE_INSTALLER_RUN == ''
-        env:
+      - env:
           GH_TOKEN: ${{ github.token }}
         run: node desktop/scripts/prepare-windows-electron.mjs
       - run: pnpm run build
-        if: env.REUSE_INSTALLER_RUN == ''
       - id: runtime
-        if: env.REUSE_INSTALLER_RUN == ''
         env:
           GH_TOKEN: ${{ github.token }}
         run: node .github/scripts/desktop-release.mjs windows-runtime
-      - if: env.REUSE_INSTALLER_RUN == ''
-        env:
+      - env:
           GH_TOKEN: ${{ github.token }}
           NOD_WINDOWS_RUNTIME_TAG: ${{ steps.runtime.outputs.windows_runtime_tag }}
           NOD_WINDOWS_RUNTIME_FINGERPRINT: ${{ steps.runtime.outputs.windows_runtime_fingerprint }}
         run: node .github/scripts/desktop-release.mjs reuse-windows-runtime
       - run: node desktop/scripts/build-windows.mjs
-        if: env.REUSE_INSTALLER_RUN == ''
-      - if: env.REUSE_INSTALLER_RUN == ''
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: nod-installer
+          name: nod-installer-base
           path: dist/windows/nod-Setup-x64.exe
           retention-days: 2
-      - if: env.REUSE_INSTALLER_RUN != ''
-        env:
+
+  upgrade:
+    needs: build-base
+    runs-on: windows-2025
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario: [finished, midway]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: '24.21.0'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: nod-installer-base
+          path: dist/base
+      - env:
           GH_TOKEN: ${{ github.token }}
-        run: gh run download $env:REUSE_INSTALLER_RUN --repo $env:GITHUB_REPOSITORY -n nod-installer -D dist/windows
-      - name: Install the build
-        run: |
-          Start-Process -FilePath dist\windows\nod-Setup-x64.exe -ArgumentList '/S' -Wait
-          Get-ChildItem "$env:LOCALAPPDATA\Programs\nod" | Select-Object -First 5
-      - name: Walk setup and notifications
+        run: gh run download $env:PR_INSTALLER_RUN --repo $env:GITHUB_REPOSITORY -n nod-installer -D dist/windows
+      - name: Upgrade from the base build
         env:
           CDP_PORT: '9222'
           SHOTS: ${{ github.workspace }}\dist\scratch-shots
-        run: node .github/scratch-1610/flow.mjs
-      - name: Collect logs
-        if: always()
-        run: |
-          New-Item -ItemType Directory -Force dist\scratch-shots | Out-Null
-          Copy-Item "$env:APPDATA\nod\profiles\local\logs\*" dist\scratch-shots -ErrorAction SilentlyContinue
-          Get-ChildItem dist\scratch-shots
+          SCENARIO: ${{ matrix.scenario }}
+          BASE_INSTALLER: ${{ github.workspace }}\dist\base\nod-Setup-x64.exe
+          PR_INSTALLER: ${{ github.workspace }}\dist\windows\nod-Setup-x64.exe
+        run: node .github/scratch-1610/upgrade.mjs
+      - if: always()
+        run: Copy-Item "$env:APPDATA\nod\profiles\local\logs\*" dist\scratch-shots -ErrorAction SilentlyContinue
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: scratch-shots
+          name: shots-upgrade-${{ matrix.scenario }}
           path: dist/scratch-shots
           retention-days: 3
           if-no-files-found: ignore
