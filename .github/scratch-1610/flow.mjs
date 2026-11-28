@@ -1,4 +1,5 @@
 import { execFile, spawn } from 'node:child_process';
+import { appendFileSync, mkdirSync } from 'node:fs';
 import { copyFile, mkdir, mkdtemp, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -17,6 +18,11 @@ const log = (...parts) => console.log(`[${((Date.now() - started) / 1000).toFixe
 
 function check(name, ok, detail = '') {
   results.push({ name, ok: Boolean(ok), detail: String(detail).slice(0, 1500) });
+  mkdirSync(out, { recursive: true });
+  appendFileSync(
+    join(out, 'progress.jsonl'),
+    `${JSON.stringify({ ...results.at(-1), at: new Date().toISOString() })}\n`,
+  );
   log(ok ? 'PASS' : 'FAIL', name, detail ? `— ${String(detail).slice(0, 600)}` : '');
 }
 
@@ -179,6 +185,13 @@ async function phase(name, fn) {
 }
 
 await mkdir(out, { recursive: true });
+setTimeout(() => {
+  appendFileSync(
+    join(out, 'progress.jsonl'),
+    `${JSON.stringify({ name: 'watchdog', ok: false, detail: 'flow ran over 30 minutes' })}\n`,
+  );
+  process.exit(2);
+}, 30 * 60_000).unref();
 const fake = spawn(process.execPath, [join(here, 'fake-model.mjs')], {
   env: { ...process.env, FAKE_MODEL_DELAY: '9000' },
   stdio: ['ignore', 'pipe', 'pipe'],
@@ -464,6 +477,8 @@ await phase('reply notification while minimised, click opens Nod', async () => {
   await wait(3000);
   const windows = await ps('window-state');
   await desktopShot('a23-after-click');
+  log(await ps('restore'));
+  await wait(1500);
   const url = await page.evaluate('location.href').catch(() => '?');
   check(
     'clicking the notification opens Nod',

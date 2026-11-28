@@ -1,4 +1,5 @@
 import { execFile, spawn } from 'node:child_process';
+import { appendFileSync, mkdirSync } from 'node:fs';
 import { copyFile, mkdir, mkdtemp, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -18,6 +19,11 @@ export const log = (...parts) =>
 
 export function check(name, ok, detail = '') {
   results.push({ name, ok: Boolean(ok), detail: String(detail).slice(0, 1500) });
+  mkdirSync(out, { recursive: true });
+  appendFileSync(
+    join(out, 'progress.jsonl'),
+    `${JSON.stringify({ ...results.at(-1), at: new Date().toISOString() })}\n`,
+  );
   log(ok ? 'PASS' : 'FAIL', name, detail ? `— ${String(detail).slice(0, 700)}` : '');
 }
 

@@ -100,6 +100,11 @@ switch ($Command) {
     foreach ($p in Nod-Windows) { [Win]::ShowWindow($p.MainWindowHandle, 6) | Out-Null; $done += $p.Id }
     "minimized $($done -join ',')"
   }
+  'restore' {
+    $done = @()
+    foreach ($p in Nod-Windows) { [Win]::ShowWindow($p.MainWindowHandle, 9) | Out-Null; $done += $p.Id }
+    "restored $($done -join ',')"
+  }
   'window-state' {
     $foreground = [Win]::GetForegroundWindow()
     $fgPid = 0; [Win]::GetWindowThreadProcessId($foreground, [ref]$fgPid) | Out-Null

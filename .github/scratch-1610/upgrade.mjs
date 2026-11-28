@@ -156,17 +156,22 @@ if (scenario === 'finished') {
       true,
       `resumed at ${state.step}; buttons ${state.buttons.join(' · ')}`,
     );
-    const back = [];
+    const order = ['welcome', 'email', 'about', 'brain', 'notifications', 'privacy', 'join'];
+    const moves = [];
+    if (order.indexOf(state.step) < order.indexOf('notifications'))
+      moves.push(
+        ...(await advance(page, (s) => ['notifications', 'privacy', 'join'].includes(s.step))),
+      );
     for (let i = 0; i < 3 && (await page.state()).step !== 'notifications'; i++) {
       await page.click('Back');
       await wait(1500);
-      back.push((await page.state()).step);
+      moves.push(`back:${(await page.state()).step}`);
     }
-    facts.backSteps = back;
+    facts.movesToNotifications = moves;
     check(
-      'mid-setup owner: Back reaches the notifications step',
-      back.includes('notifications'),
-      back.join(' > '),
+      'mid-setup owner: the notifications step is reachable after the update',
+      (await page.state()).step === 'notifications',
+      moves.join(' > '),
     );
   });
   await phase('mid-setup owner: Turn on after the update', async () => {

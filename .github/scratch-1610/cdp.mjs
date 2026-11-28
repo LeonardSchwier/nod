@@ -44,10 +44,17 @@ export async function connect(target) {
       else resolve(message.result);
     }
   };
-  const send = (method, params = {}) =>
+  const send = (method, params = {}, timeout = 45_000) =>
     new Promise((resolve, reject) => {
       const key = ++id;
-      pending.set(key, { resolve, reject });
+      const timer = setTimeout(() => {
+        pending.delete(key);
+        reject(new Error(`${method} did not answer within ${timeout} ms`));
+      }, timeout);
+      pending.set(key, {
+        resolve: (value) => (clearTimeout(timer), resolve(value)),
+        reject: (error) => (clearTimeout(timer), reject(error)),
+      });
       ws.send(JSON.stringify({ id: key, method, params }));
     });
   async function evaluate(expression) {
