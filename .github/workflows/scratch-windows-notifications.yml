@@ -1,0 +1,64 @@
+name: Scratch Windows notifications step check
+on:
+  push:
+    branches: [scratch/windows-notifications-check]
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 75
+    env:
+      CI: 'true'
+      NOD_DESKTOP_VERSION: 999.0.0
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-node
+        with:
+          cache-dependency-path: |
+            pnpm-lock.yaml
+            desktop/pnpm-lock.yaml
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version: '1.26.8'
+          cache: false
+      - run: pnpm --dir desktop install --frozen-lockfile
+      - run: ./.github/scripts/setup-windows-nsis.ps1
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: node desktop/scripts/prepare-windows-electron.mjs
+      - run: pnpm run build
+      - id: runtime
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node .github/scripts/desktop-release.mjs windows-runtime
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          NOD_WINDOWS_RUNTIME_TAG: ${{ steps.runtime.outputs.windows_runtime_tag }}
+          NOD_WINDOWS_RUNTIME_FINGERPRINT: ${{ steps.runtime.outputs.windows_runtime_fingerprint }}
+        run: node .github/scripts/desktop-release.mjs reuse-windows-runtime
+      - run: node desktop/scripts/build-windows.mjs
+      - name: Install the build
+        run: |
+          Start-Process -FilePath dist\windows\nod-Setup-x64.exe -ArgumentList '/S' -Wait
+          Get-ChildItem "$env:LOCALAPPDATA\Programs\nod" | Select-Object -First 5
+      - name: Walk setup and notifications
+        env:
+          CDP_PORT: '9222'
+          SHOTS: ${{ github.workspace }}\dist\scratch-shots
+        run: node .github/scratch-1610/flow.mjs
+      - name: Collect logs
+        if: always()
+        run: |
+          New-Item -ItemType Directory -Force dist\scratch-shots | Out-Null
+          Copy-Item "$env:APPDATA\nod\profiles\local\logs\*" dist\scratch-shots -ErrorAction SilentlyContinue
+          Get-ChildItem dist\scratch-shots
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: scratch-shots
+          path: dist/scratch-shots
+          retention-days: 3
+          if-no-files-found: ignore

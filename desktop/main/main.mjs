@@ -113,13 +113,6 @@ const setupURL = 'nod-setup://app/index.html';
 protocol.registerSchemesAsPrivileged([
   { scheme: 'nod-setup', privileges: { standard: true, secure: true } },
 ]);
-if (app.isPackaged)
-  for (const name of [
-    'remote-debugging-port',
-    'remote-debugging-pipe',
-    'auto-open-devtools-for-tabs',
-  ])
-    app.commandLine.removeSwitch(name);
 const rendererSecurity = {
   contextIsolation: true,
   nodeIntegration: false,
@@ -127,7 +120,7 @@ const rendererSecurity = {
   webSecurity: true,
   allowRunningInsecureContent: false,
   webviewTag: false,
-  devTools: !app.isPackaged,
+  devTools: true,
 };
 const testInstall =
   app.isPackaged &&
