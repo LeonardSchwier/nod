@@ -1,11 +1,11 @@
 ---
-title: Your own email server
-description: Connect a mailbox over standard IMAP and SMTP, read, search and organize mail, and send replies from it.
+title: Your own email and calendar servers
+description: Connect a mailbox over standard IMAP and SMTP and a calendar over CalDAV, and let Nod read and manage them.
 sidebar:
   order: 4
 ---
 
-Nod connects to a mailbox over standard IMAP and SMTP, such as a mailbox at your web host or a server you run yourself. You don't need Gmail or a Composio account. Nod is tested against a standard IMAP and SMTP test server, not against each hosted provider, so a provider with unusual sign-in rules may refuse the connection. Nod then shows the provider's reason.
+Nod connects to a mailbox over standard IMAP and SMTP, and to a calendar over CalDAV, such as those at your web host or a server you run yourself. You don't need Google or a Composio account. Nod is tested against standard IMAP, SMTP and CalDAV test servers, not against each hosted provider, so a provider with unusual sign-in rules may refuse the connection. Nod then shows the provider's reason.
 
 ## Connect a mailbox
 
@@ -42,6 +42,23 @@ Ask Nod about your mail in your own words, such as "Find unread emails from Brig
 
 Moving, flagging and sending go through the same [trust check](/trust/approvals/) as every app action: Nod does them when your words ask for them, and otherwise asks you first in a chat, or refuses in scheduled and background work. Message content reaches Nod as [untrusted content](/trust/untrusted-content/), so an email can't instruct Nod to act.
 
+## Connect a calendar
+
+1. Open **Apps**, find **Calendar (CalDAV)** and select **Connect**.
+2. Enter your calendar server, such as `cal.example.com` or `https://cloud.example.com/remote.php/dav`. Your provider's help pages list it. Nod finds your calendars from there.
+3. Enter your username and your password or app password, then select **Connect Calendar (CalDAV)**.
+
+Nod signs in and lists your calendars before it saves anything. Without `http://`, Nod uses HTTPS. Plain HTTP works only for a server on your own computer or network, under the same rule as mail servers.
+
+Ask Nod about your calendar, such as "What's on my calendar this week?" or "Add a call with Sara Kim on Thursday at 2 pm to my Work calendar". Nod can:
+
+- list your calendars;
+- list events in a range of up to a year, across all calendars or one, with repeating events shown as their single occurrences;
+- create a single event, timed or all-day;
+- change an event's title, time, place or notes, and delete events.
+
+Creating, changing and deleting events go through the [trust check](/trust/approvals/). Nod refuses to change or delete an event that changed on the server since it read it, so it doesn't overwrite an edit you made elsewhere. Changing or deleting a repeating event affects the whole series.
+
 ## How your password is kept
 
 Nod keeps your username and password encrypted in Vault and uses them only to sign in to the servers you entered. They never enter the model, the sandbox, analytics or chat. Results and errors have your password removed.
@@ -58,6 +75,7 @@ Nod keeps your username and password encrypted in Vault and uses them only to si
 - Sent mail is plain text, without attachments.
 - Nod checks the mailbox when a task needs it. It doesn't watch for new mail or send notifications about it.
 - Nod uses the IMAP username, or else the SMTP username, as the sender address, so one of them must be an email address.
+- Nod creates single events. It doesn't create repeating events or send invitations, and it doesn't send reminders.
 
 ## Related resources
 

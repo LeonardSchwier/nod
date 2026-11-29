@@ -75,6 +75,7 @@ import { createAgentRuntime } from '../src/runtime/index.ts';
 import { createDiscoveredOAuth } from '../src/providers/discovered/oauth.ts';
 import { createDiscoveredConnections } from '../src/server/discovered-connections.ts';
 import { createImapProvider, imapTools } from '../src/providers/imap/index.ts';
+import { caldavTools, expandEvents } from '../src/providers/caldav/index.ts';
 import { transaction } from '../src/server/transaction.ts';
 import { registerLocalAccess } from '../src/server/access.ts';
 import { createIntegrations, initializeIntegrationSchema } from '../src/server/integrations.ts';
@@ -16773,3 +16774,191 @@ test(
     assert.equal(called.length, calls);
   },
 );
+
+test('CalDAV events expand repeating series with moved occurrences, time zones and all-day ends inside the asked range', () => {
+  const zone = [
+    'BEGIN:VTIMEZONE',
+    'TZID:Europe/Berlin',
+    'BEGIN:STANDARD',
+    'DTSTART:19701025T030000',
+    'TZOFFSETFROM:+0200',
+    'TZOFFSETTO:+0100',
+    'RRULE:FREQ=YEARLY;BYMONTH=10;BYDAY=-1SU',
+    'END:STANDARD',
+    'BEGIN:DAYLIGHT',
+    'DTSTART:19700329T020000',
+    'TZOFFSETFROM:+0100',
+    'TZOFFSETTO:+0200',
+    'RRULE:FREQ=YEARLY;BYMONTH=3;BYDAY=-1SU',
+    'END:DAYLIGHT',
+    'END:VTIMEZONE',
+  ];
+  const calendar = (...lines: string[]) =>
+    ['BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//synthetic//EN', ...lines, 'END:VCALENDAR'].join(
+      '\r\n',
+    );
+  const objects = [
+    {
+      url: 'https://cal.example.test/alex/work/standup.ics',
+      etag: '"1"',
+      data: calendar(
+        ...zone,
+        'BEGIN:VEVENT',
+        'UID:standup',
+        'DTSTAMP:20261101T000000Z',
+        'DTSTART;TZID=Europe/Berlin:20261130T093000',
+        'DTEND;TZID=Europe/Berlin:20261130T094500',
+        'RRULE:FREQ=WEEKLY;COUNT=6',
+        'SUMMARY:Team standup',
+        'END:VEVENT',
+        'BEGIN:VEVENT',
+        'UID:standup',
+        'DTSTAMP:20261101T000000Z',
+        'RECURRENCE-ID;TZID=Europe/Berlin:20261207T093000',
+        'DTSTART;TZID=Europe/Berlin:20261207T110000',
+        'DTEND;TZID=Europe/Berlin:20261207T111500',
+        'SUMMARY:Team standup (moved)',
+        'END:VEVENT',
+      ),
+    },
+    {
+      url: 'https://cal.example.test/alex/work/renewal.ics',
+      data: calendar(
+        'BEGIN:VEVENT',
+        'UID:renewal',
+        'DTSTAMP:20261101T000000Z',
+        'DTSTART;VALUE=DATE:20261204',
+        'DTEND;VALUE=DATE:20261206',
+        'SUMMARY:Fernway Hosting renewal',
+        'END:VEVENT',
+      ),
+    },
+    {
+      url: 'https://cal.example.test/alex/work/daily.ics',
+      data: calendar(
+        'BEGIN:VEVENT',
+        'UID:daily',
+        'DTSTAMP:20100101T000000Z',
+        'DTSTART:20100101T070000Z',
+        'DTEND:20100101T071500Z',
+        'RRULE:FREQ=DAILY',
+        'SUMMARY:Daily check',
+        'END:VEVENT',
+      ),
+    },
+    {
+      url: 'https://cal.example.test/alex/work/later.ics',
+      data: calendar(
+        'BEGIN:VEVENT',
+        'UID:later',
+        'DTSTAMP:20261101T000000Z',
+        'DTSTART:20270115T100000Z',
+        'DTEND:20270115T110000Z',
+        'SUMMARY:Outside the range',
+        'END:VEVENT',
+      ),
+    },
+    { url: 'https://cal.example.test/alex/work/broken.ics', data: 'not a calendar' },
+  ];
+  const events = expandEvents(
+    objects,
+    { id: 'https://cal.example.test/alex/work/', name: 'Work' },
+    new Date('2026-12-04T00:00:00Z'),
+    new Date('2026-12-07T23:59:59Z'),
+  );
+  assert.deepEqual(
+    [...events]
+      .sort((a, b) => String(a.start).localeCompare(String(b.start)))
+      .map(({ summary, start, end, allDay, repeating }) => ({
+        summary,
+        start,
+        end,
+        allDay,
+        repeating,
+      })),
+    [
+      {
+        summary: 'Fernway Hosting renewal',
+        start: '2026-12-04',
+        end: '2026-12-05',
+        allDay: true,
+        repeating: false,
+      },
+      ...['04', '05', '06', '07'].map((day) => ({
+        summary: 'Daily check',
+        start: `2026-12-${day}T07:00:00.000Z`,
+        end: `2026-12-${day}T07:15:00.000Z`,
+        allDay: false,
+        repeating: true,
+      })),
+      {
+        summary: 'Team standup (moved)',
+        start: '2026-12-07T10:00:00.000Z',
+        end: '2026-12-07T10:15:00.000Z',
+        allDay: false,
+        repeating: true,
+      },
+    ],
+  );
+  assert.equal(events.find((event) => event.uid === 'standup')?.etag, '"1"');
+});
+
+test('CalDAV setup keeps the server path and allows plain HTTP only on the owner network', async (t) => {
+  const database = await hostedDatabase();
+  t.after(() => database.close());
+  const ownerId = 'synthetic-owner';
+  const verified: unknown[] = [];
+  const provider: import('../src/ports/server-accounts.ts').ServerAccountProvider = {
+    protocol: 'caldav',
+    servers: ['caldav'],
+    tools: caldavTools,
+    async verify(servers) {
+      verified.push(servers);
+    },
+    async call() {
+      return {};
+    },
+  };
+  const discovered = await createDiscoveredConnections(database.pool, {
+    ownerId,
+    baseUrl: 'http://localhost:4310',
+    grantVault: await createAppGrantVault(database.pool, {
+      ownerId,
+      keyStore: installationKeyStore,
+    }),
+    transport: createDiscoveredTransport(async () =>
+      assert.fail('CalDAV setup uses its provider.'),
+    ),
+    oauth: {
+      begin: async () => assert.fail('No OAuth.'),
+      finish: async () => assert.fail('No OAuth.'),
+      refresh: async () => assert.fail('No OAuth.'),
+    },
+    serverAccounts: new Map([['caldav', provider]]),
+    resolveHost: async (host) =>
+      host === 'cal.home.arpa'
+        ? [{ address: '10.0.0.8', family: 4 }]
+        : [{ address: '93.184.216.34', family: 4 }],
+  });
+  const server = Fastify();
+  t.after(() => server.close());
+  discovered.registerRoutes(server);
+  const connect = async (caldav: string) => {
+    const { url } = await discovered.signIn('caldav');
+    const id = new URL(url, 'http://localhost:4310').searchParams.get('connect')!;
+    return server.inject({
+      method: 'POST',
+      url: `/api/apps/discovery/${id}/server`,
+      payload: { servers: { caldav }, username: 'alex', password: 'synthetic-dav-password' },
+    });
+  };
+  const refused = await connect('http://cloud.example.com/remote.php/dav');
+  assert.equal(refused.statusCode, 400, refused.body);
+  assert.match(refused.body, /Use https/);
+  assert.equal((await connect('cloud.example.com/remote.php/dav')).statusCode, 200);
+  assert.equal((await connect('http://cal.home.arpa:5232')).statusCode, 200);
+  assert.deepEqual(verified, [
+    { caldav: { url: 'https://cloud.example.com:443/remote.php/dav/', local: false } },
+    { caldav: { url: 'http://cal.home.arpa:5232/', local: true } },
+  ]);
+});

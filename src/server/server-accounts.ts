@@ -27,6 +27,7 @@ const roles = {
     securePort: 993,
     plainPort: 143,
     scheme: 'imaps',
+    web: false,
   },
   smtp: {
     secure: 'smtps',
@@ -34,6 +35,15 @@ const roles = {
     securePort: 465,
     plainPort: 587,
     scheme: 'smtp',
+    web: false,
+  },
+  caldav: {
+    secure: 'https',
+    plain: 'http',
+    securePort: 443,
+    plainPort: 80,
+    scheme: 'https',
+    web: true,
   },
 } as const;
 export type ServerRole = keyof typeof roles;
@@ -69,7 +79,7 @@ export async function serverAddress(
   const value = typed.trim();
   const rule = roles[role];
   const label = serverLabel(role);
-  const example = `Enter the ${label} server, such as mail.example.com, or start it with ${rule.secure}:// or ${rule.plain}://.`;
+  const example = `Enter the ${label} server, such as ${rule.web ? 'cal.example.com' : 'mail.example.com'}, or start it with ${rule.secure}:// or ${rule.plain}://.`;
   if (!value || value.length > 2048 || /[?#]/.test(value)) throw new Error(example);
   const typedScheme = /^([a-z][a-z0-9+.-]*):\/\//i.exec(value)?.[1]?.toLowerCase();
   const scheme = typedScheme ?? rule.scheme;
@@ -77,7 +87,7 @@ export async function serverAddress(
   const rest = typedScheme ? value.slice(typedScheme.length + 3) : value;
   if (rest.split('/')[0].includes('@')) throw new Error(example);
   const url = URL.parse(`${scheme}://${rest}`);
-  if (!url || !url.hostname || (url.pathname !== '' && url.pathname !== '/'))
+  if (!url || !url.hostname || (!rule.web && url.pathname !== '' && url.pathname !== '/'))
     throw new Error(example);
   const host = url.hostname.replace(/^\[|\]$/g, '');
   const port = url.port
@@ -86,9 +96,15 @@ export async function serverAddress(
       ? rule.securePort
       : rule.plainPort;
   const addresses = await resolved(host, label, resolve);
+  const local = addresses.every(isPrivate);
+  if (rule.web && scheme === rule.plain && !local)
+    throw new Error(`Use https for a ${label} server on the internet.`);
+  const authority = `${isIP(host) === 6 ? `[${host}]` : host}:${port}`;
   return {
-    url: `${scheme}://${isIP(host) === 6 ? `[${host}]` : host}:${port}`,
-    local: addresses.every(isPrivate),
+    url: rule.web
+      ? `${scheme}://${authority}${url.pathname.replace(/\/*$/, '/')}`
+      : `${scheme}://${authority}`,
+    local,
     address: addresses[0].address,
   };
 }

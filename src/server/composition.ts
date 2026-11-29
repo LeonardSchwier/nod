@@ -85,6 +85,7 @@ import type { UsageTelemetry } from '../ports/provider-usage.ts';
 import { agentModels, defaultEffort, defaultModel } from '../shared/model-defaults.ts';
 import { createChatSdkTransport } from '../providers/chat-sdk/index.ts';
 import { createImapProvider } from '../providers/imap/index.ts';
+import { createCaldavProvider } from '../providers/caldav/index.ts';
 import { createWhatsAppLinkedTransport } from '../providers/chat-sdk/whatsapp.ts';
 import { combineMessagingTransports } from '../providers/chat-sdk/combined.ts';
 import { createChatSdkSetupVerifier } from '../providers/chat-sdk/settings.ts';
@@ -1374,7 +1375,10 @@ async function initializeApplication(
         ),
       };
     },
-    serverAccounts: new Map([['imap', createImapProvider()]]),
+    serverAccounts: new Map([
+      ['imap', createImapProvider()],
+      ['caldav', createCaldavProvider()],
+    ]),
     runCli: runConnectedCli,
     verifyCli: runConnectedCli
       ? async (cli, args, environment, timeoutSeconds, signal) =>

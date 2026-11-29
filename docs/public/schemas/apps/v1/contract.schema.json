@@ -26,7 +26,7 @@
         },
         "type": {
           "type": "string",
-          "enum": ["imap"]
+          "enum": ["imap", "caldav"]
         },
         "tool": {
           "type": "object",
