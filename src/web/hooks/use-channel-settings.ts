@@ -46,7 +46,10 @@ export function useChannelSettings({
   const waiting =
     (watchTelegram && telegramState(telegram).waiting) ||
     (watchWhatsApp && whatsapp?.enabled && whatsapp.mode === 'linked') ||
-    (watchSignal && signal?.enabled && signal.mode === 'linked');
+    (watchSignal &&
+      signal?.enabled &&
+      signal.mode === 'linked' &&
+      signal.connectionState !== 'connected');
   const enabled = settings?.channels.some((channel) => channel.enabled);
 
   async function load() {

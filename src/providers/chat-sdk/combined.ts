@@ -61,8 +61,7 @@ export function combineMessagingTransports(
       return transport.pairing(channelId);
     },
     async unlink(channelId) {
-      for (const transport of channelId ? [forChannel(channelId)] : transports)
-        await transport?.unlink?.(channelId);
+      await forChannel(channelId)?.unlink?.(channelId);
     },
     async cancelPairing(pairingId, restart, channelId = 'whatsapp') {
       return (await forChannel(channelId)?.cancelPairing?.(pairingId, restart, channelId)) ?? false;

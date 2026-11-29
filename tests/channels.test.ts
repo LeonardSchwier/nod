@@ -1539,11 +1539,11 @@ test(
             assert.equal((await transport.pairing!()).state, 'connected');
             failClear = true;
             failLogout = true;
-            await assert.rejects(transport.unlink!(), /key deletion failure/);
+            await assert.rejects(transport.unlink!('whatsapp'), /key deletion failure/);
             assert.equal((await transport.pairing!()).state, 'failed');
             assert.equal(transport.channels[0].available, false);
-            await transport.unlink!();
-            await transport.unlink!();
+            await transport.unlink!('whatsapp');
+            await transport.unlink!('whatsapp');
             assert.equal(logouts, 1);
             assert.equal(
               (
@@ -6466,7 +6466,11 @@ async function fakeSignalCli(t: test.TestContext) {
       failSend = message;
     },
     async emit(...envelopes: unknown[]) {
-      while (!streams.size) await new Promise((resolve) => setTimeout(resolve, 5));
+      const deadline = Date.now() + 5000;
+      while (!streams.size) {
+        assert.ok(Date.now() < deadline, 'Signal never subscribed to the event stream');
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
       for (const stream of streams)
         for (const envelope of envelopes)
           stream.write(`event:receive\ndata:${JSON.stringify({ envelope })}\n\n`);
@@ -6659,6 +6663,7 @@ test('Signal Note to Self chats with the linked account and ignores its own echo
   assert.deepEqual(transport.channels[0].allowedSenderIds, ['+15550000001']);
   const target = { channelId: 'signal', accountId: '+15550000001', threadId: '+15550000001' };
   await drainSignal(transport, () => transport.channels[0].available === true);
+  assert.equal(transport.channels[0].available, true);
   const sent = await transport.post({ ...target, text: 'Reply' });
   assert.deepEqual(cli.calls.at(-1)?.params, {
     account: '+15550000001',
@@ -6769,7 +6774,7 @@ function fakeSignalProcess(answer: (method: string, params: Record<string, unkno
 
 test('managed Signal links by QR code, chats in Note to Self and unlinks the device', async (t) => {
   let linked = false;
-  let finish: { resolve(value: unknown): void; reject(error: Error): void } | undefined;
+  const finishes: Array<{ resolve(value: unknown): void; reject(error: Error): void }> = [];
   let links = 0;
   const fake = fakeSignalProcess((method) => {
     if (method === 'listAccounts') return linked ? [{ number: '+15550000001', aci: 'a' }] : [];
@@ -6777,7 +6782,7 @@ test('managed Signal links by QR code, chats in Note to Self and unlinks the dev
       return { deviceLinkUri: `sgnl://linkdevice?uuid=fixture-${++links}&pub_key=key` };
     if (method === 'finishLink')
       return new Promise((resolve, reject) => {
-        finish = { resolve, reject };
+        finishes.push({ resolve, reject });
       });
     if (method === 'send') return { timestamp: 1_800_000_000_123, results: [{ type: 'SUCCESS' }] };
     return {};
@@ -6799,22 +6804,28 @@ test('managed Signal links by QR code, chats in Note to Self and unlinks the dev
   const first = await transport.pairing!('signal');
   assert.equal(first.qr, 'sgnl://linkdevice?uuid=fixture-1&pub_key=key');
   assert.ok(Date.parse(first.expiresAt!) > Date.now());
-  await until(() => Boolean(finish));
+  await until(() => finishes.length === 1);
   assert.deepEqual(fake.calls.find((call) => call.method === 'finishLink')?.params, {
     deviceLinkUri: first.qr,
     deviceName: 'Nod',
   });
 
-  finish!.reject(new Error('Link request timed out, please try again.'));
+  finishes[0].reject(new Error('Link request timed out, please try again.'));
   await until(async () => (await transport.pairing!('signal')).state === 'expired');
-  finish = undefined;
   assert.equal(await transport.cancelPairing!('not-current', true), false);
   assert.equal(await transport.cancelPairing!(first.pairingId!, true), true);
   await until(async () => (await transport.pairing!('signal')).qr?.includes('fixture-2') ?? false);
-  await until(() => Boolean(finish));
+  await until(() => finishes.length === 2);
+  const second = await transport.pairing!('signal');
+  assert.equal(await transport.cancelPairing!(second.pairingId!, true), true);
+  await until(async () => (await transport.pairing!('signal')).qr?.includes('fixture-3') ?? false);
+  await until(() => finishes.length === 3);
   linked = true;
-  finish!.resolve({ number: '+15550000001', aci: 'a' });
+  finishes[1].resolve({ number: '+15550000001', aci: 'a' });
   await until(async () => (await transport.pairing!('signal')).state === 'connected');
+  finishes[2].reject(new Error('Link request timed out, please try again.'));
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal((await transport.pairing!('signal')).state, 'connected');
   assert.equal((await transport.pairing!('signal')).accountHandle, '+15550000001');
   assert.deepEqual(
     transport.channels.map(({ status, accountId, allowedSenderIds }) => ({

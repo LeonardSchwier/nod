@@ -921,7 +921,7 @@ export function createWhatsAppLinkedTransport(options: {
     async cancelPairing(expected, restart = false) {
       if (expected !== pairingId || state.state === 'connected' || (!restart && linkedAt))
         return false;
-      await this.unlink!();
+      await this.unlink!('whatsapp');
       return true;
     },
     async close() {
