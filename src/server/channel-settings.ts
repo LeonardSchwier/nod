@@ -366,7 +366,7 @@ export async function createChannelSettings(
       restart?: boolean,
       provider?: ChannelProvider,
     ): Promise<boolean>;
-    unlink?(provider?: ChannelProvider): Promise<void>;
+    unlink?(provider: ChannelProvider): Promise<void>;
     observed?(): (channels: ChannelConnectionObservation[]) => void;
   },
 ) {

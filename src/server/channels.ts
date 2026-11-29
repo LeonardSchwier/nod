@@ -2195,7 +2195,7 @@ export async function createChannels(pool: Pool, options: ChannelOptions) {
       if (closed || replacing || !transport.pairing) throw new Error('QR pairing is unavailable.');
       return transport.pairing(channelId);
     },
-    async unlink(channelId?: string) {
+    async unlink(channelId: string) {
       if (closed || replacing) throw new Error('Channel configuration is unavailable.');
       await transport.unlink?.(channelId);
     },

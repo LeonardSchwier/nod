@@ -32,6 +32,7 @@ export function SignalSetup({
   const currentLink = useRef<ChannelLinkStatus | undefined>(undefined);
   const visible = useRef(false);
   const restartPending = useRef(false);
+  const revision = useRef(0);
   const saved = Boolean(setup?.enabled && setup.mode === 'linked');
 
   async function cancel(status?: ChannelLinkStatus) {
@@ -50,20 +51,22 @@ export function SignalSetup({
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout>;
     async function poll() {
+      const version = revision.current;
       try {
         if (restartPending.current) return;
         const next = await api<ChannelLinkStatus>(pairingPath, {
           signal: AbortSignal.any([controller.signal, AbortSignal.timeout(10_000)]),
           cache: 'no-store',
         });
-        if (controller.signal.aborted || restartPending.current) return;
+        if (controller.signal.aborted || restartPending.current || version !== revision.current)
+          return;
         setLink(next);
         setFailure('');
         if (next.state === 'connected' && currentLink.current?.state !== 'connected')
           void onRefresh();
         currentLink.current = next;
       } catch (cause) {
-        if (!controller.signal.aborted && !restartPending.current) {
+        if (!controller.signal.aborted && !restartPending.current && version === revision.current) {
           setLink((current) => (current ? { ...current, qr: undefined } : current));
           setFailure(errorMessage(cause));
         }
@@ -84,6 +87,7 @@ export function SignalSetup({
     const pairingId = currentLink.current?.pairingId;
     if (busy || restartPending.current || !pairingId) return;
     restartPending.current = true;
+    revision.current++;
     setRestarting(true);
     setLink((current) => (current ? { ...current, qr: undefined } : current));
     try {
@@ -193,7 +197,7 @@ export function SignalSetup({
               </Notice>
             )}
           </div>
-          {state !== 'connected' && link?.pairingId && !canRestart && (
+          {state !== 'connected' && !setup?.managed && link?.pairingId && !canRestart && (
             <p className="whatsapp-setup-hint">Closing this window cancels setup.</p>
           )}
           {(state === 'connected' || canRestart) && (

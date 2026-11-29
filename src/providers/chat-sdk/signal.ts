@@ -531,13 +531,14 @@ export function createSignalTransport(
   }
 
   async function link() {
-    if (linking || account || !channel.available) return;
+    if (linking === pairingId || account || !channel.available) return;
     const id = (linking = pairingId);
+    const stale = () => pairingId !== id || Boolean(account) || closed;
     try {
       const started = z
         .object({ deviceLinkUri: z.string().startsWith('sgnl://linkdevice?').max(2048) })
         .parse(await rpc('startLink', {}));
-      if (pairingId !== id) return;
+      if (stale()) return;
       state = {
         state: 'awaiting_scan',
         qr: started.deviceLinkUri,
@@ -550,13 +551,12 @@ export function createSignalTransport(
         .parse(
           await rpc('finishLink', { deviceLinkUri: started.deviceLinkUri, deviceName: 'Nod' }),
         );
-      if (pairingId !== id) return;
       if (finished.number && e164.test(finished.number)) identify(finished.number);
       else await discover();
-      if (!account)
+      if (!account && pairingId === id)
         state = { state: 'failed', error: 'Signal linked an account without a phone number.' };
     } catch (cause) {
-      if (pairingId !== id || closed) return;
+      if (stale()) return;
       const detail = cause instanceof Error ? cause.message : undefined;
       state = /timed out|did not finish/i.test(detail ?? '')
         ? { state: 'expired' }
