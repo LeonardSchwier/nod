@@ -34,7 +34,7 @@ Choose a new backup directory whose parent already exists:
 sh backup.sh /absolute/path/to/nod-backup-2026-10-23
 ```
 
-The command stops the server, browser, and workspace while it copies data. It resumes only the services that were running beforehand, including if the backup fails.
+The command stops the server, browser, workspace, and Signal container while it copies data. It resumes only the services that were running beforehand, including if the backup fails.
 
 | Backup item              | What it preserves                                                                             |
 | ------------------------ | --------------------------------------------------------------------------------------------- |
