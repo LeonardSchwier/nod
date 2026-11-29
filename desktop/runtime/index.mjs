@@ -180,7 +180,7 @@ async function prepare(options, onComputerStart, progress = {}) {
   for (const entry of [manifest.guest, manifest.dockerGuest, ...manifest.images]) {
     if (
       !/^[a-f0-9]{64}$/.test(entry.sha256) ||
-      !/^(guest\.img|docker-guest\.tar\.gz|images\/(workspace|browser|postgres)\.tar\.zst)$/.test(
+      !/^(guest\.img|docker-guest\.tar\.gz|images\/(workspace|browser|postgres|signal)\.tar\.zst)$/.test(
         entry.file,
       )
     )
@@ -460,9 +460,9 @@ async function prepare(options, onComputerStart, progress = {}) {
 
 function validImage(item) {
   if (
-    !['workspace', 'browser', 'postgres'].includes(item.name) ||
+    !['workspace', 'browser', 'postgres', 'signal'].includes(item.name) ||
     !/^sha256:[a-f0-9]{64}$/.test(item.id) ||
-    !/^images\/(workspace|browser|postgres)\.tar\.zst$/.test(item.file)
+    !/^images\/(workspace|browser|postgres|signal)\.tar\.zst$/.test(item.file)
   )
     throw new Error('The Nod computer image is invalid.');
   return item;
@@ -632,6 +632,7 @@ export function computerNames(dataRoot) {
     workspace: `nod-workspace-${identity}`,
     browser: `nod-browser-${identity}`,
     postgres: `nod-postgres-${identity}`,
+    signal: `nod-signal-${identity}`,
   };
 }
 
@@ -779,6 +780,7 @@ export async function finishRuntime({
     ['control', '172.31.80.0/24', 'nod-control'],
     ['workspace', '172.31.81.0/24', 'nod-workspace'],
     ['browser', '172.31.82.0/24', 'nod-browser'],
+    ['signal', '172.31.83.0/24', 'nod-signal'],
   ]) {
     const name = `nod-${role}-${identity}`;
     await ensureNetwork(runDocker, { name, subnet, bridge });
@@ -788,6 +790,7 @@ export async function finishRuntime({
     browser: `nod-browser-${identity}`,
     workspace: `nod-workspace-${identity}`,
     tools: `nod-tools-${identity}`,
+    signal: `nod-signal-${identity}`,
   };
   for (const volume of Object.values(volumes)) await runDocker(['volume', 'create', volume]);
   const image = (name) => manifest.images.find((item) => item.name === name).id;
@@ -809,6 +812,8 @@ export async function finishRuntime({
   await runDocker(['rm', '--force', names.postgres]).catch(() => {});
   loadImage('workspace');
   loadImage('browser');
+  const signalImage = manifest.images.some((item) => item.name === 'signal');
+  if (signalImage) loadImage('signal');
   const wrapperRoot = join(controlRoot, 'bin');
   if (process.platform !== 'win32') {
     await mkdir(wrapperRoot, { recursive: true, mode: 0o700 });
@@ -942,6 +947,30 @@ exec "$docker" "$@"
       { signal },
     );
   };
+  const startSignal = async () => {
+    if (!signalImage) return;
+    await images.signal;
+    await replaceContainer(runDocker, names.signal, image('signal'), [
+      '--network',
+      `nod-signal-${identity}`,
+      '--init',
+      '--cap-drop',
+      'ALL',
+      '--security-opt',
+      'no-new-privileges:true',
+      '--read-only',
+      '--pids-limit',
+      '256',
+      '--memory',
+      '1g',
+      '--cpus',
+      '1',
+      '--tmpfs',
+      '/tmp:exec,size=128m',
+      '--volume',
+      `${volumes.signal}:/var/lib/signal-cli`,
+    ]);
+  };
   try {
     await startContainers();
   } catch (error) {
@@ -956,8 +985,10 @@ exec "$docker" "$@"
     if (damaged.size) await runDocker(['image', 'rm', '--force', ...damaged]);
     loadImage('workspace');
     loadImage('browser');
+    if (signalImage) loadImage('signal');
     await startContainers();
   }
+  await startSignal().catch(() => {});
   await runtimeReady;
   await removeStaleImages(runDocker, runGuest, manifest).catch(() => {});
   status('ready', 'Your private computer is ready.', 'ready');

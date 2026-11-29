@@ -22,7 +22,12 @@ import {
   type WhatsAppDrop,
 } from '../src/providers/chat-sdk/whatsapp.ts';
 import { combineMessagingTransports } from '../src/providers/chat-sdk/combined.ts';
-import { createSignalTransport } from '../src/providers/chat-sdk/signal.ts';
+import {
+  createSignalProcessConnection,
+  createSignalTransport,
+  type SignalProcess,
+} from '../src/providers/chat-sdk/signal.ts';
+import { createSignalContainerConnection } from '../src/providers/signal-cli/index.ts';
 import type { InboundReaction } from '../src/ports/messaging.ts';
 import { createChannelSessionStore } from '../src/server/channel-session.ts';
 import { createChannelMedia } from '../src/server/channel-media.ts';
@@ -6714,4 +6719,197 @@ test('Signal reports missing configuration without contacting signal-cli', async
   );
   assert.equal(request.mock.callCount(), 0);
   await transport.close();
+});
+
+function fakeSignalProcess(answer: (method: string, params: Record<string, unknown>) => unknown): {
+  child: SignalProcess;
+  calls: Array<{ method: string; params: Record<string, unknown> }>;
+  notify(params: unknown): void;
+} {
+  const stdin = new PassThrough();
+  const stdout = new PassThrough();
+  const events = new EventEmitter();
+  const calls: Array<{ method: string; params: Record<string, unknown> }> = [];
+  let buffer = '';
+  stdin.on('data', (chunk) => {
+    buffer += chunk.toString();
+    let newline: number;
+    while ((newline = buffer.indexOf('\n')) >= 0) {
+      const { id, method, params = {} } = JSON.parse(buffer.slice(0, newline));
+      buffer = buffer.slice(newline + 1);
+      if (method !== 'version') calls.push({ method, params });
+      void Promise.resolve(answer(method, params)).then(
+        (result) => stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id, result })}\n`),
+        (error: Error) =>
+          stdout.write(
+            `${JSON.stringify({ jsonrpc: '2.0', id, error: { code: -1, message: error.message } })}\n`,
+          ),
+      );
+    }
+  });
+  const child: SignalProcess = {
+    stdin,
+    stdout,
+    on(event: string, listener: (...args: any[]) => void) {
+      events.on(event, listener);
+      return child;
+    },
+    kill() {
+      events.emit('exit', null);
+    },
+  } as SignalProcess;
+  return {
+    child,
+    calls,
+    notify(params) {
+      stdout.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'receive', params })}\n`);
+    },
+  };
+}
+
+test('managed Signal links by QR code, chats in Note to Self and unlinks the device', async (t) => {
+  let linked = false;
+  let finish: { resolve(value: unknown): void; reject(error: Error): void } | undefined;
+  let links = 0;
+  const fake = fakeSignalProcess((method) => {
+    if (method === 'listAccounts') return linked ? [{ number: '+15550000001', aci: 'a' }] : [];
+    if (method === 'startLink')
+      return { deviceLinkUri: `sgnl://linkdevice?uuid=fixture-${++links}&pub_key=key` };
+    if (method === 'finishLink')
+      return new Promise((resolve, reject) => {
+        finish = { resolve, reject };
+      });
+    if (method === 'send') return { timestamp: 1_800_000_000_123, results: [{ type: 'SUCCESS' }] };
+    return {};
+  });
+  const transport = createSignalTransport(
+    { SIGNAL_ENABLED: 'true', SIGNAL_MODE: 'managed' },
+    { connection: createSignalProcessConnection(() => fake.child), retryMs: () => 10 },
+  );
+  t.after(() => transport.close());
+  assert.equal(transport.channels[0].status, 'setup_required');
+  const until = async (check: () => Promise<boolean> | boolean) => {
+    const deadline = Date.now() + 5000;
+    while (!(await check())) {
+      assert.ok(Date.now() < deadline, 'Signal fixture timed out');
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+  };
+  await until(async () => (await transport.pairing!('signal')).state === 'awaiting_scan');
+  const first = await transport.pairing!('signal');
+  assert.equal(first.qr, 'sgnl://linkdevice?uuid=fixture-1&pub_key=key');
+  assert.ok(Date.parse(first.expiresAt!) > Date.now());
+  await until(() => Boolean(finish));
+  assert.deepEqual(fake.calls.find((call) => call.method === 'finishLink')?.params, {
+    deviceLinkUri: first.qr,
+    deviceName: 'Nod',
+  });
+
+  finish!.reject(new Error('Link request timed out, please try again.'));
+  await until(async () => (await transport.pairing!('signal')).state === 'expired');
+  finish = undefined;
+  assert.equal(await transport.cancelPairing!('not-current', true), false);
+  assert.equal(await transport.cancelPairing!(first.pairingId!, true), true);
+  await until(async () => (await transport.pairing!('signal')).qr?.includes('fixture-2') ?? false);
+  await until(() => Boolean(finish));
+  linked = true;
+  finish!.resolve({ number: '+15550000001', aci: 'a' });
+  await until(async () => (await transport.pairing!('signal')).state === 'connected');
+  assert.equal((await transport.pairing!('signal')).accountHandle, '+15550000001');
+  assert.deepEqual(
+    transport.channels.map(({ status, accountId, allowedSenderIds }) => ({
+      status,
+      accountId,
+      allowedSenderIds,
+    })),
+    [{ status: 'configured', accountId: '+15550000001', allowedSenderIds: ['+15550000001'] }],
+  );
+
+  const sync = (account: string, timestamp: number, message: string) => ({
+    account,
+    envelope: {
+      sourceNumber: '+15550000001',
+      syncMessage: {
+        sentMessage: { timestamp, message, destinationNumber: '+15550000001' },
+      },
+    },
+  });
+  fake.notify(sync('+15550000009', 20, 'Other account'));
+  fake.notify(sync('+15550000001', 21, 'Fixture note'));
+  const messages: InboundMessage[] = [];
+  await until(async () => {
+    await transport.poll!(async (message) => {
+      messages.push(message);
+    });
+    return messages.length > 0;
+  });
+  assert.deepEqual(
+    messages.map(({ accountId, senderId, threadId, messageId, text }) => ({
+      accountId,
+      senderId,
+      threadId,
+      messageId,
+      text,
+    })),
+    [
+      {
+        accountId: '+15550000001',
+        senderId: '+15550000001',
+        threadId: '+15550000001',
+        messageId: '21',
+        text: 'Fixture note',
+      },
+    ],
+  );
+  const sent = await transport.post({
+    channelId: 'signal',
+    accountId: '+15550000001',
+    threadId: '+15550000001',
+    text: 'Reply',
+  });
+  assert.equal(sent.id, '1800000000123');
+  assert.deepEqual(fake.calls.at(-1), {
+    method: 'send',
+    params: { account: '+15550000001', noteToSelf: true, message: 'Reply' },
+  });
+
+  await transport.unlink!('signal');
+  assert.deepEqual(
+    fake.calls.slice(-2).map(({ method, params }) => ({ method, params })),
+    [
+      { method: 'unregister', params: { account: '+15550000001' } },
+      {
+        method: 'deleteLocalAccountData',
+        params: { account: '+15550000001', ignoreRegistered: true },
+      },
+    ],
+  );
+  assert.equal(transport.channels[0].status, 'setup_required');
+  assert.equal((await transport.pairing!('signal')).state, 'logged_out');
+  await assert.rejects(
+    transport.post({
+      channelId: 'signal',
+      accountId: '+15550000001',
+      threadId: '+15550000001',
+      text: 'After unlink',
+    }),
+    /The Signal target is unavailable/,
+  );
+});
+
+test('the managed Signal bridge runs only the fixed command in a Nod Signal container', () => {
+  const launches: Array<{ command: string; args: string[] }> = [];
+  const connection = createSignalContainerConnection('nod-signal-fixture', (command, args) => {
+    launches.push({ command, args });
+    return fakeSignalProcess(() => ({})).child;
+  });
+  void connection.run({ ready() {}, event() {} }, AbortSignal.timeout(50)).catch(() => {});
+  assert.deepEqual(launches, [
+    {
+      command: 'docker',
+      args: ['exec', '-i', '--user', 'signal-cli', 'nod-signal-fixture', 'nod-signal-bridge'],
+    },
+  ]);
+  for (const name of ['nod-browser', 'signal', 'nod-signal;rm'])
+    assert.throws(() => createSignalContainerConnection(name), /SIGNAL_CONTAINER/);
 });

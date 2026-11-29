@@ -18,6 +18,7 @@ import {
   whatsappSetupHeading,
   type WhatsAppSetupStep,
 } from '../components/whatsapp-setup';
+import { SignalSetup } from '../components/signal-setup';
 import type { ChannelProvider, ChannelSetupSummary } from '../../shared/contracts';
 import { telegramState, useChannelSettings } from '../hooks/use-channel-settings';
 import { channelSetupBody, telegramBotUrl } from '../lib/secondary-pages';
@@ -46,6 +47,11 @@ const providers = [
     id: 'whatsapp' as const,
     name: 'WhatsApp',
     description: 'Chat with Nod in WhatsApp.',
+  },
+  {
+    id: 'signal' as const,
+    name: 'Signal',
+    description: 'Chat with Nod in Signal’s Note to Self.',
   },
 ];
 const channelStatus = {
@@ -395,71 +401,6 @@ function ChannelCard({
   );
 }
 
-function SignalCard({
-  live,
-}: {
-  live?: {
-    status: string;
-    missing?: string[];
-    available?: boolean;
-    error?: string;
-    lastMessageAt?: string | null;
-  };
-}) {
-  const configured = live?.status === 'configured';
-  const status: keyof typeof channelStatus | null = !live
-    ? null
-    : !configured
-      ? 'needs-setup'
-      : live.error
-        ? 'connection-failed'
-        : live.available === false
-          ? 'connecting'
-          : null;
-  return (
-    <IntegrationCard
-      id="channel-signal"
-      className="channel-option"
-      name="Signal"
-      logo={<img src="/logos/signal.svg" alt="" width={24} height={24} />}
-      description="Chat with Nod in Signal through signal-cli."
-      detail={
-        live
-          ? [
-              'Managed by your server.',
-              live.missing?.length ? `Check ${live.missing.join(', ')}.` : '',
-              live.error ||
-                (configured && live.lastMessageAt !== undefined
-                  ? live.lastMessageAt
-                    ? `Last message from you: ${formatDateTime(live.lastMessageAt)}.`
-                    : 'No message from you yet.'
-                  : ''),
-            ]
-              .filter(Boolean)
-              .join(' ')
-          : 'Set up in your server configuration.'
-      }
-      badge={
-        status && (
-          <span className="channel-chip" data-status={status}>
-            {channelStatus[status]}
-          </span>
-        )
-      }
-      actions={
-        live ? undefined : (
-          <Button variant="outline" size="sm" asChild>
-            <a href="https://nod.n8n.io/docs/use/channels/#signal" target="_blank" rel="noreferrer">
-              Setup guide
-              <ExternalLink size={16} aria-hidden="true" />
-            </a>
-          </Button>
-        )
-      }
-    />
-  );
-}
-
 export function Channels() {
   const [editing, setEditing] = useState<ChannelProvider | null>(null);
   const {
@@ -480,6 +421,7 @@ export function Channels() {
   } = useChannelSettings({
     watchTelegram: editing === 'telegram',
     watchWhatsApp: editing === 'whatsapp',
+    watchSignal: editing === 'signal',
   });
   const [step, setStep] = useState(0);
   const [fields, setFields] = useState<Record<string, string>>({});
@@ -526,8 +468,6 @@ export function Channels() {
         ].join(':');
   const connected = channels.filter((channel) => channel.connected);
   const available = channels.filter((channel) => !channel.connected);
-  const signalLive = data?.channels.find((item) => item.provider === 'signal');
-  const signalCard = <SignalCard live={signalLive} />;
   useEffect(() => {
     if (telegramStage)
       document
@@ -630,7 +570,7 @@ export function Channels() {
     !whatsappCloud &&
     (editing === 'telegram' ? telegramStatus.paired : selected.setup.mode !== 'linked'),
   );
-  function cards(items: typeof channels, extra?: React.ReactNode) {
+  function cards(items: typeof channels) {
     return (
       <div className="channel-options">
         {items.map((channel) => (
@@ -640,15 +580,14 @@ export function Channels() {
             busy={busy || resuming || (!settings?.ready && !channel.setup?.managed)}
             onConnect={() => open(channel.provider.id)}
             onPair={() =>
-              channel.provider.id === 'whatsapp' ? open('whatsapp') : void resumeTelegram()
+              channel.provider.id === 'telegram' ? void resumeTelegram() : open(channel.provider.id)
             }
             onReconnect={async () => {
               if ((await reconnect(channel.provider.id)) && channel.setup?.mode === 'linked')
-                open('whatsapp');
+                open(channel.provider.id);
             }}
           />
         ))}
-        {extra}
       </div>
     );
   }
@@ -679,18 +618,16 @@ export function Channels() {
         ) : null
       ) : (
         <>
-          {(connected.length > 0 || signalLive) && (
+          {connected.length > 0 && (
             <section className="channels-group" aria-labelledby="channels-connected">
               <h2 id="channels-connected">Your channels</h2>
-              {cards(connected, signalLive && signalCard)}
+              {cards(connected)}
             </section>
           )}
-          {(available.length > 0 || !signalLive) && (
+          {available.length > 0 && (
             <section className="channels-group" aria-labelledby="channels-available">
-              <h2 id="channels-available">
-                {connected.length || signalLive ? 'More' : 'Available'}
-              </h2>
-              {cards(available, !signalLive && signalCard)}
+              <h2 id="channels-available">{connected.length ? 'More' : 'Available'}</h2>
+              {cards(available)}
             </section>
           )}
         </>
@@ -724,7 +661,9 @@ export function Channels() {
               )?.focus({ preventScroll: true });
           }}
         >
-          <DialogTitle>Disconnect {removing === 'whatsapp' ? 'WhatsApp' : 'Telegram'}?</DialogTitle>
+          <DialogTitle>
+            Disconnect {providers.find((provider) => provider.id === removing)?.name}?
+          </DialogTitle>
           <DialogDescription>
             Nod will stop receiving messages here. You can connect again later.
           </DialogDescription>
@@ -909,6 +848,30 @@ export function Channels() {
                   </Button>
                 )}
               </div>
+            </>
+          ) : editing === 'signal' ? (
+            <>
+              <DialogTitle className="channel-wizard-title">
+                <img src="/logos/signal.svg" alt="" width={24} height={24} />
+                {selected?.setup?.connectionState === 'connected' ? 'Signal' : 'Connect Signal'}
+              </DialogTitle>
+              <DialogDescription>
+                {selected?.setup?.connectionState === 'connected'
+                  ? 'Keep Nod running to receive messages.'
+                  : 'Link your Signal account with a QR code.'}
+              </DialogDescription>
+              <SignalSetup
+                setup={selected?.setup}
+                busy={busy}
+                ready={Boolean(settings?.ready)}
+                error={error}
+                onSave={async (input) => (await save('signal', input)).ok}
+                onRefresh={load}
+                onDisconnect={
+                  selected?.setup?.managed ? undefined : () => confirmDisconnect('signal')
+                }
+                onDone={close}
+              />
             </>
           ) : !whatsappCloud ? (
             <>

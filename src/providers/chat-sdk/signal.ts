@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import {
   MessagingAttachmentError,
@@ -7,11 +8,13 @@ import {
   type MessagingChannel,
   type MessagingTransport,
 } from '../../ports/messaging.ts';
+import type { ChannelLinkStatus } from '../../shared/contracts.ts';
 import { errorCode } from '../../shared/error-code.ts';
 import { signalText } from './format.ts';
 
 const maxAttachmentBytes = 100 * 1024 * 1024;
 const idleMs = 120_000;
+const linkLifetimeMs = 5 * 60_000;
 const e164 = /^\+[1-9]\d{6,14}$/;
 
 const attachment = z.object({
@@ -41,7 +44,6 @@ const dataMessage = z.object({
 const envelope = z.object({
   sourceNumber: z.string().nullish(),
   source: z.string().nullish(),
-  timestamp: z.number().int().positive().optional(),
   dataMessage: dataMessage.nullish(),
   syncMessage: z
     .object({
@@ -58,21 +60,46 @@ const envelope = z.object({
 
 export type SignalEnvironment = Record<string, string | undefined>;
 
+export interface SignalConnection {
+  run(
+    handlers: { ready(): void; event(payload: unknown): void },
+    signal: AbortSignal,
+  ): Promise<void>;
+  rpc(method: string, params: Record<string, unknown>, signal?: AbortSignal): Promise<unknown>;
+}
+
+export type SignalProcess = {
+  stdin: NodeJS.WritableStream;
+  stdout: NodeJS.ReadableStream;
+  on(event: 'exit', listener: (code: number | null) => void): unknown;
+  on(event: 'error', listener: (error: Error) => void): unknown;
+  kill(): unknown;
+};
+
+class SignalRpcError extends Error {}
+
+export function signalMode(env: SignalEnvironment) {
+  if (env.SIGNAL_MODE === 'managed' || env.SIGNAL_MODE === 'external') return env.SIGNAL_MODE;
+  return env.SIGNAL_HTTP_URL ? 'external' : 'managed';
+}
+
 export function signalEnabled(env: SignalEnvironment) {
   if (env.SIGNAL_ENABLED !== undefined && env.SIGNAL_ENABLED !== '')
     return env.SIGNAL_ENABLED === 'true';
-  return Boolean(env.SIGNAL_HTTP_URL || env.SIGNAL_ACCOUNT);
+  return Boolean(env.SIGNAL_HTTP_URL || env.SIGNAL_ACCOUNT || env.SIGNAL_MODE);
 }
 
 function signalMissing(env: SignalEnvironment) {
   const missing: string[] = [];
-  try {
-    if (!['http:', 'https:'].includes(new URL(env.SIGNAL_HTTP_URL ?? '').protocol))
+  if (signalMode(env) === 'external') {
+    try {
+      if (!['http:', 'https:'].includes(new URL(env.SIGNAL_HTTP_URL ?? '').protocol))
+        missing.push('SIGNAL_HTTP_URL');
+    } catch {
       missing.push('SIGNAL_HTTP_URL');
-  } catch {
-    missing.push('SIGNAL_HTTP_URL');
+    }
+    if (!e164.test(env.SIGNAL_ACCOUNT ?? '')) missing.push('SIGNAL_ACCOUNT');
   }
-  if (!e164.test(env.SIGNAL_ACCOUNT ?? '')) missing.push('SIGNAL_ACCOUNT');
   if (env.SIGNAL_ALLOWED_NUMBER && !e164.test(env.SIGNAL_ALLOWED_NUMBER))
     missing.push('SIGNAL_ALLOWED_NUMBER');
   return missing;
@@ -89,27 +116,265 @@ function reason(cause: unknown) {
   return cause instanceof Error ? redact(cause.message) : undefined;
 }
 
-class SignalRpcError extends Error {}
+function rpcFailure(method: string, body: unknown, status?: number) {
+  const parsed = z
+    .object({
+      error: z
+        .object({ code: z.number().optional(), message: z.string().optional() })
+        .passthrough()
+        .optional(),
+    })
+    .safeParse(body);
+  const error = parsed.success ? parsed.data.error : undefined;
+  return new SignalRpcError(
+    `Signal ${method} failed${status === undefined ? '' : ` with status ${status}`}${
+      error?.code !== undefined ? `, code ${error.code}` : ''
+    }${error?.message ? `: ${redact(error.message)}` : ''}.`,
+  );
+}
+
+export function createSignalHttpConnection(
+  url: string,
+  account: string,
+  request: typeof fetch = fetch,
+): SignalConnection {
+  const base = url.replace(/\/+$/, '');
+  async function healthy(signal: AbortSignal) {
+    const response = await request(`${base}/api/v1/check`, {
+      signal: AbortSignal.any([AbortSignal.timeout(10_000), signal]),
+      redirect: 'error',
+    });
+    await response.body?.cancel().catch(() => {});
+    if (!response.ok) throw new Error(`signal-cli health check returned status ${response.status}`);
+  }
+  return {
+    async rpc(method, params, signal) {
+      let response: Response;
+      try {
+        response = await request(`${base}/api/v1/rpc`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ jsonrpc: '2.0', id: randomUUID(), method, params }),
+          signal: AbortSignal.any([
+            AbortSignal.timeout(method === 'send' ? 120_000 : 30_000),
+            ...(signal ? [signal] : []),
+          ]),
+          redirect: 'error',
+        });
+      } catch (cause) {
+        const detail = reason(cause);
+        throw new SignalRpcError(
+          `Signal ${method} could not reach signal-cli${detail ? `: ${detail}` : ''}.`,
+          { cause },
+        );
+      }
+      const body: unknown = await response.json().catch(() => undefined);
+      const parsed = z
+        .object({ result: z.unknown().optional(), error: z.unknown().optional() })
+        .safeParse(body);
+      if (!response.ok || !parsed.success || parsed.data.error !== undefined)
+        throw rpcFailure(method, body, response.status);
+      return parsed.data.result;
+    },
+    async run(handlers, signal) {
+      const connection = new AbortController();
+      const active = AbortSignal.any([connection.signal, signal]);
+      let activity = Date.now();
+      const watchdog = setInterval(() => {
+        if (Date.now() - activity < idleMs) return;
+        activity = Date.now();
+        healthy(active).catch(() => connection.abort());
+      }, 30_000);
+      watchdog.unref();
+      try {
+        await healthy(active);
+        const response = await request(
+          `${base}/api/v1/events?account=${encodeURIComponent(account)}`,
+          { headers: { Accept: 'text/event-stream' }, signal: active, redirect: 'error' },
+        );
+        if (!response.ok || !response.body)
+          throw new Error(`signal-cli events returned status ${response.status}`);
+        handlers.ready();
+        const decoder = new TextDecoder();
+        let buffer = '';
+        let data: string[] = [];
+        for await (const chunk of response.body) {
+          activity = Date.now();
+          buffer += decoder.decode(chunk, { stream: true });
+          let newline: number;
+          while ((newline = buffer.indexOf('\n')) >= 0) {
+            const line = buffer.slice(0, newline).replace(/\r$/, '');
+            buffer = buffer.slice(newline + 1);
+            if (!line) {
+              if (data.length) {
+                try {
+                  handlers.event(JSON.parse(data.join('\n')));
+                } catch {}
+              }
+              data = [];
+            } else if (line.startsWith('data:')) data.push(line.slice(5).trimStart());
+          }
+          if (buffer.length > 8 * 1024 * 1024)
+            throw new Error('signal-cli sent an oversized event');
+        }
+        throw new Error('signal-cli closed the event stream');
+      } finally {
+        clearInterval(watchdog);
+        connection.abort();
+      }
+    },
+  };
+}
+
+type Waiting = { method: string; resolve(value: unknown): void; reject(error: Error): void };
+
+export function createSignalProcessConnection(launch: () => SignalProcess): SignalConnection {
+  let current: { child: SignalProcess; pending: Map<string, Waiting> } | undefined;
+  return {
+    async rpc(method, params, signal) {
+      const connection = current;
+      if (!connection)
+        throw new SignalRpcError(`Signal ${method} failed: signal-cli is not connected.`);
+      const id = randomUUID();
+      const timeout =
+        method === 'finishLink' ? linkLifetimeMs + 30_000 : method === 'send' ? 120_000 : 30_000;
+      const operation = AbortSignal.any([
+        AbortSignal.timeout(timeout),
+        ...(signal ? [signal] : []),
+      ]);
+      return new Promise((resolve, reject) => {
+        const abort = () => {
+          connection.pending.delete(id);
+          const detail = reason(operation.reason);
+          reject(
+            new SignalRpcError(`Signal ${method} did not finish${detail ? `: ${detail}` : ''}.`),
+          );
+        };
+        if (operation.aborted) return abort();
+        operation.addEventListener('abort', abort, { once: true });
+        const done = () => operation.removeEventListener('abort', abort);
+        connection.pending.set(id, {
+          method,
+          resolve(value) {
+            done();
+            resolve(value);
+          },
+          reject(error) {
+            done();
+            reject(error);
+          },
+        });
+        connection.child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
+      });
+    },
+    async run(handlers, signal) {
+      const child = launch();
+      const connection = { child, pending: new Map<string, Waiting>() };
+      current = connection;
+      const stop = () => child.kill();
+      signal.addEventListener('abort', stop, { once: true });
+      try {
+        await new Promise<void>((_, reject) => {
+          let buffer = '';
+          let ready = false;
+          child.on('error', reject);
+          child.on('exit', (code) =>
+            reject(
+              new Error(`signal-cli bridge exited${code === null ? '' : ` with code ${code}`}`),
+            ),
+          );
+          child.stdout.on('data', (chunk: Buffer | string) => {
+            buffer += chunk.toString();
+            if (buffer.length > 64 * 1024 * 1024) {
+              child.kill();
+              return;
+            }
+            let newline: number;
+            while ((newline = buffer.indexOf('\n')) >= 0) {
+              const line = buffer.slice(0, newline).trim();
+              buffer = buffer.slice(newline + 1);
+              if (!line) continue;
+              let message: unknown;
+              try {
+                message = JSON.parse(line);
+              } catch {
+                continue;
+              }
+              const parsed = z
+                .object({
+                  id: z.union([z.string(), z.number()]).nullish(),
+                  method: z.string().optional(),
+                  params: z.unknown().optional(),
+                  result: z.unknown().optional(),
+                  error: z.unknown().optional(),
+                })
+                .safeParse(message);
+              if (!parsed.success) continue;
+              if (parsed.data.method === 'receive') {
+                handlers.event(parsed.data.params);
+                continue;
+              }
+              if (parsed.data.id === undefined || parsed.data.id === null) continue;
+              const id = String(parsed.data.id);
+              if (id === 'nod-ready') {
+                if (!ready) {
+                  ready = true;
+                  handlers.ready();
+                }
+                continue;
+              }
+              const waiting = connection.pending.get(id);
+              connection.pending.delete(id);
+              if (!waiting) continue;
+              if (parsed.data.error !== undefined)
+                waiting.reject(rpcFailure(waiting.method, message));
+              else waiting.resolve(parsed.data.result);
+            }
+          });
+          child.stdin.write(
+            `${JSON.stringify({ jsonrpc: '2.0', id: 'nod-ready', method: 'version' })}\n`,
+          );
+        });
+      } finally {
+        signal.removeEventListener('abort', stop);
+        if (current === connection) current = undefined;
+        for (const waiting of connection.pending.values())
+          waiting.reject(
+            new SignalRpcError(`Signal ${waiting.method} failed: signal-cli disconnected.`),
+          );
+        connection.pending.clear();
+        child.kill();
+      }
+    },
+  };
+}
 
 export function createSignalTransport(
   env: SignalEnvironment,
-  options: { fetch?: typeof fetch; retryMs?: (attempt: number) => number } = {},
+  options: {
+    fetch?: typeof fetch;
+    connection?: SignalConnection;
+    retryMs?: (attempt: number) => number;
+  } = {},
 ): MessagingTransport {
-  const request = options.fetch ?? fetch;
   const retryMs =
     options.retryMs ??
     ((attempt: number) => Math.min(2000 * 2 ** attempt, 60_000) * (1 + Math.random() * 0.2));
+  const mode = signalMode(env);
   const missing = signalMissing(env);
-  const base = missing.length ? '' : env.SIGNAL_HTTP_URL!.replace(/\/+$/, '');
-  const account = env.SIGNAL_ACCOUNT ?? '';
-  const owner = env.SIGNAL_ALLOWED_NUMBER || account;
-  const noteToSelf = owner === account;
+  const allowed = env.SIGNAL_ALLOWED_NUMBER || undefined;
+  let account = mode === 'external' ? (env.SIGNAL_ACCOUNT ?? '') : '';
+  const connection = missing.length
+    ? undefined
+    : (options.connection ??
+      (mode === 'external'
+        ? createSignalHttpConnection(env.SIGNAL_HTTP_URL!, account, options.fetch)
+        : undefined));
   const channel: MessagingChannel = {
     id: 'signal',
-    status: missing.length ? 'setup_required' : 'configured',
-    missing,
-    ...(missing.length ? {} : { accountId: account }),
-    allowedSenderIds: missing.length ? [] : [owner],
+    status: 'setup_required',
+    missing: connection || missing.length ? missing : ['SIGNAL_CONTAINER'],
+    allowedSenderIds: [],
     supportsAttachments: true,
     presenceMs: 10_000,
     available: false,
@@ -119,9 +384,23 @@ export function createSignalTransport(
   const reactions: InboundReaction[] = [];
   const sent = new Map<number, number>();
   const reacted = new Map<string, string>();
+  let state: ChannelLinkStatus = { state: 'connecting' };
+  let pairingId = randomUUID();
+  let linking: string | undefined;
   let listener: (() => void) | undefined;
   let loop: Promise<void> | undefined;
   let closed = false;
+  const owner = () => allowed ?? account;
+  const noteToSelf = () => owner() === account;
+
+  function identify(next: string) {
+    account = next;
+    channel.accountId = next;
+    channel.allowedSenderIds = [owner()];
+    channel.status = 'configured';
+    state = { state: 'connected', accountHandle: next };
+  }
+  if (mode === 'external' && connection) identify(account);
 
   function remember(timestamp: number) {
     const now = Date.now();
@@ -130,52 +409,13 @@ export function createSignalTransport(
   }
 
   async function rpc(method: string, params: Record<string, unknown>, signal?: AbortSignal) {
-    let response: Response;
-    try {
-      response = await request(`${base}/api/v1/rpc`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          jsonrpc: '2.0',
-          id: `${method}-${Date.now()}`,
-          method,
-          params: { account, ...params },
-        }),
-        signal: AbortSignal.any([
-          AbortSignal.timeout(method === 'send' ? 120_000 : 30_000),
-          lifetime.signal,
-          ...(signal ? [signal] : []),
-        ]),
-        redirect: 'error',
-      });
-    } catch (cause) {
-      const detail = reason(cause);
-      throw new SignalRpcError(
-        `Signal ${method} could not reach signal-cli${detail ? `: ${detail}` : ''}.`,
-        {
-          cause,
-        },
-      );
-    }
-    const body = await response.json().catch(() => undefined);
-    const parsed = z
-      .object({
-        result: z.unknown().optional(),
-        error: z
-          .object({ code: z.number().optional(), message: z.string().optional() })
-          .passthrough()
-          .optional(),
-      })
-      .safeParse(body);
-    if (!response.ok || !parsed.success || parsed.data.error) {
-      const error = parsed.success ? parsed.data.error : undefined;
-      throw new SignalRpcError(
-        `Signal ${method} failed with status ${response.status}${
-          error?.code !== undefined ? `, code ${error.code}` : ''
-        }${error?.message ? `: ${redact(error.message)}` : ''}.`,
-      );
-    }
-    return parsed.data.result;
+    if (!connection)
+      throw new SignalRpcError(`Signal ${method} failed: signal-cli is not configured.`);
+    return connection.rpc(
+      method,
+      { ...(account ? { account } : {}), ...params },
+      AbortSignal.any([lifetime.signal, ...(signal ? [signal] : [])]),
+    );
   }
 
   function target(input: { channelId: string; accountId: string; threadId: string }) {
@@ -183,10 +423,10 @@ export function createSignalTransport(
       channel.status !== 'configured' ||
       input.channelId !== 'signal' ||
       input.accountId !== account ||
-      input.threadId !== owner
+      input.threadId !== owner()
     )
       throw new Error('The Signal target is unavailable.');
-    return noteToSelf ? { noteToSelf: true } : { recipient: [owner] };
+    return noteToSelf() ? { noteToSelf: true } : { recipient: [owner()] };
   }
 
   async function send(params: Record<string, unknown>) {
@@ -206,10 +446,9 @@ export function createSignalTransport(
     file: z.infer<typeof attachment>,
     source?: 'sticker',
   ): MessagingAttachment {
-    const mimeType = file.contentType || 'application/octet-stream';
     return {
       name: file.filename || (source ? 'sticker.webp' : file.voiceNote ? 'voice.m4a' : 'file'),
-      mimeType,
+      mimeType: file.contentType || 'application/octet-stream',
       size: file.size ?? 0,
       ...(file.voiceNote ? { voice: true } : {}),
       ...(source ? { source } : {}),
@@ -227,7 +466,11 @@ export function createSignalTransport(
   }
 
   function handle(payload: unknown) {
-    const raw = z.object({ envelope: z.unknown() }).safeParse(payload);
+    if (channel.status !== 'configured') return;
+    const raw = z
+      .object({ envelope: z.unknown(), account: z.string().nullish() })
+      .safeParse(payload);
+    if (raw.success && raw.data.account && raw.data.account !== account) return;
     const parsed = envelope.safeParse(raw.success ? raw.data.envelope : payload);
     if (!parsed.success) return;
     const value = parsed.data;
@@ -235,25 +478,24 @@ export function createSignalTransport(
     let message: z.infer<typeof dataMessage> | undefined;
     if (value.syncMessage) {
       const synced = value.syncMessage.sentMessage;
-      if (!synced || !noteToSelf) return;
+      if (!synced || !noteToSelf()) return;
       if ((synced.destinationNumber ?? synced.destination) !== account) return;
       if (sent.delete(synced.timestamp)) return;
       sender = account;
       message = synced;
     } else {
       sender = value.sourceNumber ?? (e164.test(value.source ?? '') ? value.source! : undefined);
-      if (!sender || sender === account || sender !== owner) return;
+      if (!sender || sender === account || sender !== owner()) return;
       message = value.dataMessage ?? undefined;
     }
     if (!message || message.groupInfo || message.groupV2) return;
     if (message.reaction) {
-      const emoji = message.reaction.isRemove ? null : message.reaction.emoji || null;
       reactions.push({
         channelId: 'signal',
         accountId: account,
         senderId: sender,
         messageId: String(message.reaction.targetSentTimestamp),
-        reaction: emoji,
+        reaction: message.reaction.isRemove ? null : message.reaction.emoji || null,
       });
       listener?.();
       return;
@@ -271,7 +513,7 @@ export function createSignalTransport(
       accountId: account,
       senderId: sender,
       messageId: String(message.timestamp),
-      threadId: owner,
+      threadId: owner(),
       text,
       ...(files.length ? { attachments: files } : {}),
       ...(message.quote ? { replyToMessageId: String(message.quote.id) } : {}),
@@ -280,71 +522,79 @@ export function createSignalTransport(
     listener?.();
   }
 
-  async function healthy(signal: AbortSignal) {
-    const response = await request(`${base}/api/v1/check`, {
-      signal: AbortSignal.any([AbortSignal.timeout(10_000), signal]),
-      redirect: 'error',
-    });
-    await response.body?.cancel().catch(() => {});
-    if (!response.ok) throw new Error(`signal-cli health check returned status ${response.status}`);
+  async function discover() {
+    const accounts = z
+      .array(z.object({ number: z.string().nullish() }).passthrough())
+      .parse(await rpc('listAccounts', {}));
+    const linked = accounts.map((item) => item.number).find((number) => e164.test(number ?? ''));
+    if (linked) identify(linked);
+  }
+
+  async function link() {
+    if (linking || account || !channel.available) return;
+    const id = (linking = pairingId);
+    try {
+      const started = z
+        .object({ deviceLinkUri: z.string().startsWith('sgnl://linkdevice?').max(2048) })
+        .parse(await rpc('startLink', {}));
+      if (pairingId !== id) return;
+      state = {
+        state: 'awaiting_scan',
+        qr: started.deviceLinkUri,
+        expiresAt: new Date(Date.now() + linkLifetimeMs).toISOString(),
+      };
+      listener?.();
+      const finished = z
+        .object({ number: z.string().nullish() })
+        .passthrough()
+        .parse(
+          await rpc('finishLink', { deviceLinkUri: started.deviceLinkUri, deviceName: 'Nod' }),
+        );
+      if (pairingId !== id) return;
+      if (finished.number && e164.test(finished.number)) identify(finished.number);
+      else await discover();
+      if (!account)
+        state = { state: 'failed', error: 'Signal linked an account without a phone number.' };
+    } catch (cause) {
+      if (pairingId !== id || closed) return;
+      const detail = cause instanceof Error ? cause.message : undefined;
+      state = /timed out|did not finish/i.test(detail ?? '')
+        ? { state: 'expired' }
+        : { state: 'failed', ...(detail ? { error: detail } : {}) };
+    } finally {
+      if (linking === id) linking = undefined;
+      listener?.();
+    }
   }
 
   async function listen() {
     let attempt = 0;
-    while (!closed) {
-      const connection = new AbortController();
-      const signal = AbortSignal.any([connection.signal, lifetime.signal]);
-      let activity = Date.now();
-      const watchdog = setInterval(() => {
-        if (Date.now() - activity < idleMs) return;
-        activity = Date.now();
-        healthy(signal).catch(() => connection.abort());
-      }, 30_000);
-      watchdog.unref();
+    while (!closed && connection) {
       try {
-        await healthy(signal);
-        const response = await request(
-          `${base}/api/v1/events?account=${encodeURIComponent(account)}`,
-          { headers: { Accept: 'text/event-stream' }, signal, redirect: 'error' },
+        await connection.run(
+          {
+            ready() {
+              channel.available = true;
+              channel.error = undefined;
+              attempt = 0;
+              if (mode === 'managed')
+                void discover()
+                  .catch(() => {})
+                  .finally(() => listener?.());
+              listener?.();
+            },
+            event: handle,
+          },
+          lifetime.signal,
         );
-        if (!response.ok || !response.body)
-          throw new Error(`signal-cli events returned status ${response.status}`);
-        channel.available = true;
-        channel.error = undefined;
-        attempt = 0;
-        listener?.();
-        const decoder = new TextDecoder();
-        let buffer = '';
-        let data: string[] = [];
-        for await (const chunk of response.body) {
-          activity = Date.now();
-          buffer += decoder.decode(chunk, { stream: true });
-          let newline: number;
-          while ((newline = buffer.indexOf('\n')) >= 0) {
-            const line = buffer.slice(0, newline).replace(/\r$/, '');
-            buffer = buffer.slice(newline + 1);
-            if (!line) {
-              if (data.length) {
-                try {
-                  handle(JSON.parse(data.join('\n')));
-                } catch {}
-              }
-              data = [];
-            } else if (line.startsWith('data:')) data.push(line.slice(5).trimStart());
-            if (buffer.length > 8 * 1024 * 1024)
-              throw new Error('signal-cli sent an oversized event');
-          }
-        }
-        throw new Error('signal-cli closed the event stream');
       } catch (cause) {
         if (closed) break;
         const detail = reason(cause);
         channel.available = false;
         channel.error = `Nod could not connect to signal-cli${detail ? `: ${detail}` : ''}. Check that the signal-cli daemon is running.`;
+        if (!account && state.state !== 'expired' && state.state !== 'failed')
+          state = { state: 'disconnected', error: channel.error };
         listener?.();
-      } finally {
-        clearInterval(watchdog);
-        connection.abort();
       }
       await new Promise<void>((resolve) => {
         const timer = setTimeout(resolve, retryMs(attempt++));
@@ -360,6 +610,11 @@ export function createSignalTransport(
     }
   }
 
+  function start() {
+    if (closed || !connection) return;
+    loop ??= listen();
+  }
+
   return {
     get channels() {
       return [channel];
@@ -368,8 +623,7 @@ export function createSignalTransport(
       listener = next;
     },
     async poll(accept, _pair, react) {
-      if (channel.status !== 'configured' || closed) return;
-      loop ??= listen();
+      start();
       while (!closed && incoming.length) {
         await accept(incoming[0]);
         incoming.shift();
@@ -378,6 +632,34 @@ export function createSignalTransport(
         await react?.(reactions[0]);
         reactions.shift();
       }
+    },
+    async pairing() {
+      start();
+      if (mode === 'managed' && !account && !['expired', 'failed'].includes(state.state))
+        void link();
+      return { ...state, pairingId, ...(account ? { accountHandle: account } : {}) };
+    },
+    async cancelPairing(expected, restart = false) {
+      if (expected !== pairingId || account) return false;
+      pairingId = randomUUID();
+      state = { state: 'connecting' };
+      if (restart) void link();
+      return true;
+    },
+    async unlink() {
+      if (mode !== 'managed' || !connection) return;
+      if (account) {
+        await rpc('unregister', {}).catch(() => {});
+        await rpc('deleteLocalAccountData', { ignoreRegistered: true });
+      }
+      account = '';
+      channel.accountId = undefined;
+      channel.allowedSenderIds = [];
+      channel.status = 'setup_required';
+      incoming.length = 0;
+      reactions.length = 0;
+      pairingId = randomUUID();
+      state = { state: 'logged_out' };
     },
     async receive() {
       return { status: 404, body: { error: 'Signal does not use a webhook.' } };
@@ -407,39 +689,27 @@ export function createSignalTransport(
           unsent.push(file.name);
         }
       }
+      const styled = (part: { text: string; styles: string[] } | undefined) => ({
+        message: part?.text ?? '',
+        ...(part?.styles.length ? { textStyle: part.styles } : {}),
+      });
       const last = parts.length - 1;
       for (const [index, part] of parts.entries())
         if (index < last || !files.length)
-          ids.push(
-            await send({
-              ...destination,
-              message: part.text,
-              ...(part.styles.length ? { textStyle: part.styles } : {}),
-              ...(ids.length ? {} : quote),
-            }),
-          );
-      if (files.length) {
-        const caption = parts[last];
+          ids.push(await send({ ...destination, ...styled(part), ...(ids.length ? {} : quote) }));
+      if (files.length)
         ids.push(
           await send({
             ...destination,
-            message: caption?.text ?? '',
-            ...(caption?.styles.length ? { textStyle: caption.styles } : {}),
+            ...styled(parts[last]),
             attachments: files,
             ...(ids.length ? {} : quote),
           }),
         );
-      }
       if (unsent.length) {
         const notice = await input.attachmentFailure?.(unsent.map((name) => ({ name })));
         for (const part of signalText(notice ?? ''))
-          ids.push(
-            await send({
-              ...destination,
-              message: part.text,
-              ...(part.styles.length ? { textStyle: part.styles } : {}),
-            }),
-          );
+          ids.push(await send({ ...destination, ...styled(part) }));
       }
       if (!ids.length) throw new Error('Signal delivery was not confirmed.');
       return { id: ids[0], ids };
@@ -454,7 +724,7 @@ export function createSignalTransport(
         {
           ...destination,
           emoji: input.reaction ?? previous,
-          targetAuthor: owner,
+          targetAuthor: owner(),
           targetTimestamp: Number(input.messageId),
           ...(input.reaction ? {} : { remove: true }),
         },
@@ -467,7 +737,7 @@ export function createSignalTransport(
     },
     async presence(input) {
       const destination = target(input);
-      if (noteToSelf || !channel.available) return;
+      if (noteToSelf() || !channel.available) return;
       await rpc('sendTyping', destination, input.signal);
     },
     async close() {

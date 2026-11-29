@@ -3386,6 +3386,7 @@ async function startEngine({ database, signal }) {
     DATABASE_URL: database.url,
     BROWSER_CONTAINER: containers.browser,
     WORKSPACE_CONTAINER: containers.workspace,
+    SIGNAL_CONTAINER: containers.signal,
     ...providerEnvironment,
     NODE_ENV: 'production',
     PORT: String(port),

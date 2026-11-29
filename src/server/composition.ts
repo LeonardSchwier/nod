@@ -79,7 +79,8 @@ import type { UsageTelemetry } from '../ports/provider-usage.ts';
 import { agentModels, defaultEffort, defaultModel } from '../shared/model-defaults.ts';
 import { createChatSdkTransport } from '../providers/chat-sdk/index.ts';
 import { createWhatsAppLinkedTransport } from '../providers/chat-sdk/whatsapp.ts';
-import { createSignalTransport, signalEnabled } from '../providers/chat-sdk/signal.ts';
+import { createSignalTransport, signalEnabled, signalMode } from '../providers/chat-sdk/signal.ts';
+import { createSignalContainerConnection } from '../providers/signal-cli/index.ts';
 import { combineMessagingTransports } from '../providers/chat-sdk/combined.ts';
 import { createChatSdkSetupVerifier } from '../providers/chat-sdk/settings.ts';
 import { createContainerBrowserComputer } from '../providers/container-browser/index.ts';
@@ -643,9 +644,17 @@ export function createDefaultAdapters(
       managed: managedChannelEnvironment(env),
       create: (environment) => {
         const base = createMessaging(environment);
-        return signalEnabled(env)
-          ? combineMessagingTransports(base, createSignalTransport(env))
-          : base;
+        const configured = { ...env, ...environment };
+        if (!signalEnabled(configured)) return base;
+        return combineMessagingTransports(
+          base,
+          createSignalTransport(
+            configured,
+            signalMode(configured) === 'managed'
+              ? { connection: createSignalContainerConnection(env.SIGNAL_CONTAINER || undefined) }
+              : {},
+          ),
+        );
       },
     },
     linkPreviews: createPublicLinkPreviewProvider(),
@@ -2878,15 +2887,15 @@ async function initializeApplication(
         keyStore: adapters.keyStore,
         verifier: setup.verifier,
         managed: setup.managed,
-        linkStatus: async () => {
+        linkStatus: async (provider) => {
           if (!channels) throw new Error('Messaging is not ready.');
-          return channels.pairing();
+          return channels.pairing(provider);
         },
-        unlink: async () => {
-          await channels?.unlink();
+        unlink: async (provider) => {
+          await channels?.unlink(provider);
         },
-        cancelPairing: async (pairingId, restart) =>
-          (await channels?.cancelPairing(pairingId, restart)) ?? false,
+        cancelPairing: async (pairingId, restart, provider) =>
+          (await channels?.cancelPairing(pairingId, restart, provider)) ?? false,
         apply: async (environment) => {
           if (!channels) throw new Error('Messaging is not ready.');
           await channels.replaceTransport(setup.create(environment));

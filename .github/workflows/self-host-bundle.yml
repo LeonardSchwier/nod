@@ -99,6 +99,12 @@ jobs:
           --file Dockerfile.workspace
           --tag nod-workspace:${{ github.sha }}
           --label org.opencontainers.image.revision=${{ github.sha }} .
+      - name: Build the Signal image
+        run: >-
+          docker buildx build --load --platform linux/${{ matrix.arch }}
+          --file Dockerfile.signal
+          --tag nod-signal:${{ github.sha }}
+          --label org.opencontainers.image.revision=${{ github.sha }} .
       - name: Validate the native stack
         run: node deployment/self-host/check.mjs
       - name: Package the tested images
