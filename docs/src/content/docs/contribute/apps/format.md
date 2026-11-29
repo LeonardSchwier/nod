@@ -16,7 +16,7 @@ Every shipped app must pass the Agent Plugins schemas and Nod's app profile.
 | [Agent Skills](https://agentskills.io/specification)                           | Optional instructions and reference files                         |
 | [Semantic Versioning](https://semver.org/)                                     | App definition versions                                           |
 
-Nod adds display fields, typed connection bindings, private setup choices, required fixtures, and approval rules. Version one includes MCP, API, CLI, and owner-supplied mail and calendar server bindings. The app card, Connect flow, and public page use one app model. A plugin for another client can use features outside this profile. Check this reference before copying a Codex or Claude plugin.
+Nod adds display fields, typed connection bindings, private setup choices, required fixtures, and approval rules. Version one includes MCP, API, CLI, and owner-supplied mail, calendar and contacts server bindings. The app card, Connect flow, and public page use one app model. A plugin for another client can use features outside this profile. Check this reference before copying a Codex or Claude plugin.
 
 The API and CLI bindings use these standards and conventions:
 
@@ -63,7 +63,7 @@ The [app schema](https://nod.n8n.io/docs/schemas/apps/v1/app.schema.json) and [f
 | `prompts`      | Two to four concrete example requests                                             |
 | `requirements` | One to eight account, plan, scope, or version requirements                        |
 | `limitations`  | One to eight statements of unsupported or restricted behavior                     |
-| `connection`   | Required typed MCP, HTTP API, CLI, mail, or calendar server connection definition |
+| `connection`   | Required typed MCP, HTTP API, CLI, mail, calendar, or contacts server connection definition |
 
 Unknown fields and unsupported connection combinations fail validation. Other client extension namespaces keep their own meaning. A profile version change requires an explicit migration.
 
@@ -109,7 +109,7 @@ The path contains slash-separated letters, digits, underscores, and hyphens. Nod
 
 Nod applies its address policy outside the manifest. Only n8n has the existing local-address exception and fixed localhost probe. Tokens go only to the saved address.
 
-## Owner-supplied mail and calendar servers
+## Owner-supplied mail, calendar and contacts servers
 
 Use this connection shape for a mailbox the user hosts anywhere:
 
@@ -120,7 +120,7 @@ Use this connection shape for a mailbox the user hosts anywhere:
 }
 ```
 
-The Connect form asks for the IMAP and SMTP servers, the username and the password, and optionally a different SMTP login. Nod signs in to both servers before it saves the account, and offers the built-in mail tools. The read fixture uses `type: "imap"` and one of those tools, such as `mail_list_folders`, with its exact input schema. For a calendar, use `{ "type": "caldav", "authentication": ["password"] }`. The Connect form asks for the CalDAV address, the username and the password, and the fixture uses a calendar tool such as `calendar_list`. See [Your own email and calendar servers](/connect/own-servers/) for the address and TLS policy.
+The Connect form asks for the IMAP and SMTP servers, the username and the password, and optionally a different SMTP login. Nod signs in to both servers before it saves the account, and offers the built-in mail tools. The read fixture uses `type: "imap"` and one of those tools, such as `mail_list_folders`, with its exact input schema. For a calendar, use `{ "type": "caldav", "authentication": ["password"] }`. The Connect form asks for the CalDAV address, the username and the password, and the fixture uses a calendar tool such as `calendar_list`. For contacts, use `{ "type": "carddav", "authentication": ["password"] }` with a contacts tool such as `contacts_list_books`. See [Your own email, calendar and contacts servers](/connect/own-servers/) for the address and TLS policy.
 
 ## HTTP API and CLI bindings
 
@@ -160,6 +160,7 @@ The keys name the fields that connection asks for. Any other key fails validatio
 | CLI                                            | The names in its `environment`         |
 | Owner-supplied mail server                     | `imap`, `smtp`, `username`, `password` |
 | Owner-supplied calendar server                 | `caldav`, `username`, `password`       |
+| Owner-supplied contacts server                 | `carddav`, `username`, `password`      |
 
 A hint is fixed text from the app definition. It contains no value, and Nod shows it only for the connection the app defines.
 
@@ -190,7 +191,7 @@ Use a documented read tool. `input` must match its schema. `output` must contain
 
 The tool name must have one to 100 characters and must not start with `replace_`. The description must have one to 2,000 characters. Set `inputSchema.type` to `object`. The framework validates it as JSON Schema 2020-12. It then checks the sample input against every declared constraint, including patterns.
 
-This is the MCP fixture. Set `type: "mcp"` in new fixtures. Older v1 MCP fixtures without `type` remain valid. API fixtures use `type: "http"` and a `request`. Mail and calendar server fixtures use `type: "imap"` or `type: "caldav"` with a `tool` and `input` like the MCP fixture. CLI fixtures use `type: "cli"`, `argv`, `format`, and `timeoutSeconds`. See [API and CLI examples](/contribute/apps/api-and-cli/).
+This is the MCP fixture. Set `type: "mcp"` in new fixtures. Older v1 MCP fixtures without `type` remain valid. API fixtures use `type: "http"` and a `request`. Mail, calendar and contacts server fixtures use `type: "imap"`, `type: "caldav"` or `type: "carddav"` with a `tool` and `input` like the MCP fixture. CLI fixtures use `type: "cli"`, `argv`, `format`, and `timeoutSeconds`. See [API and CLI examples](/contribute/apps/api-and-cli/).
 
 The fixture must match the connection type. The loader also validates the normalized setup with the runtime access-path schema. Offline checks do not prove external availability. Provider acceptance remains required.
 

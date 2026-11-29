@@ -3,6 +3,7 @@ import { Compile } from 'typebox/compile';
 import { bundledApps, isServerApp, type BundledApp } from '../src/server/app-catalog.ts';
 import { createImapProvider } from '../src/providers/imap/index.ts';
 import { createCaldavProvider } from '../src/providers/caldav/index.ts';
+import { createCarddavProvider } from '../src/providers/carddav/index.ts';
 import type { ServerAccountProvider, ServerProtocol } from '../src/ports/server-accounts.ts';
 import { createDiscoveredTransport } from '../src/providers/discovered/remote.ts';
 import { createSkillLibrary } from '../src/providers/pi/skills.ts';
@@ -23,6 +24,7 @@ const schemaCheck = Compile(Meta['https://json-schema.org/draft/2020-12/schema']
 const serverProviders: Record<ServerProtocol, ServerAccountProvider> = {
   imap: createImapProvider(),
   caldav: createCaldavProvider(),
+  carddav: createCarddavProvider(),
 };
 
 export async function checkAppContract(app: BundledApp) {

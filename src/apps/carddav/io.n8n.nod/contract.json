@@ -1,0 +1,26 @@
+{
+  "$schema": "https://nod.n8n.io/docs/schemas/apps/v1/contract.schema.json",
+  "source": "https://www.rfc-editor.org/rfc/rfc6352#section-6.3",
+  "type": "carddav",
+  "tool": {
+    "name": "contacts_list_books",
+    "description": "List the address books in this account with their ids and names.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {},
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true
+    }
+  },
+  "input": {},
+  "output": {
+    "books": [
+      {
+        "id": "https://dav.example.test/addressbooks/alex/contacts/",
+        "name": "Contacts"
+      }
+    ]
+  }
+}

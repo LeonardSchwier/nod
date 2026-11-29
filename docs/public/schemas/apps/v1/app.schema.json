@@ -651,6 +651,42 @@
           },
           "required": ["type", "authentication"],
           "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "carddav"
+            },
+            "authentication": {
+              "type": "array",
+              "prefixItems": [
+                {
+                  "type": "string",
+                  "const": "password"
+                }
+              ],
+              "items": false,
+              "minItems": 1,
+              "maxItems": 1
+            },
+            "hints": {
+              "type": "object",
+              "propertyNames": {
+                "type": "string",
+                "enum": ["carddav", "username", "password"]
+              },
+              "additionalProperties": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 200,
+                "pattern": "^\\S(?:[\\s\\S]*\\S)?$"
+              }
+            }
+          },
+          "required": ["type", "authentication"],
+          "additionalProperties": false
         }
       ]
     }

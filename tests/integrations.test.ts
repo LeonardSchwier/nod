@@ -72,6 +72,7 @@ import { createDiscoveredOAuth } from '../src/providers/discovered/oauth.ts';
 import { createDiscoveredConnections } from '../src/server/discovered-connections.ts';
 import { createImapProvider, imapTools } from '../src/providers/imap/index.ts';
 import { caldavTools, createCaldavProvider, expandEvents } from '../src/providers/caldav/index.ts';
+import { readContacts } from '../src/providers/carddav/index.ts';
 import { transaction } from '../src/server/transaction.ts';
 import { registerLocalAccess } from '../src/server/access.ts';
 import { createIntegrations, initializeIntegrationSchema } from '../src/server/integrations.ts';
@@ -16944,4 +16945,68 @@ test('CalDAV stays on the entered address, keeps eventIds inside their calendar 
   foreign = false;
   redirect = true;
   await assert.rejects(call('calendar_list'), /redirected the request to another address/);
+});
+
+test('CardDAV contacts read vCard 3 and 4 values, including escaped semicolons, and skip broken cards', () => {
+  const contacts = readContacts(
+    [
+      {
+        url: 'https://dav.example.test/alex/contacts/sara.vcf',
+        etag: '"7"',
+        data: [
+          'BEGIN:VCARD',
+          'VERSION:3.0',
+          'UID:sara',
+          'FN:Sara Kim',
+          'N:Kim;Sara;;;',
+          'EMAIL;TYPE=INTERNET:sara@brightline.example',
+          'TEL;TYPE=CELL:+49 30 1234567',
+          'ORG:Brightline Studio;Production',
+          'TITLE:Producer',
+          'NOTE:Prefers calls\; met at\\, the conference',
+          'BDAY:1990-04-12',
+          'END:VCARD',
+        ].join('\r\n'),
+      },
+      {
+        url: 'https://dav.example.test/alex/contacts/taxi.vcf',
+        data: [
+          'BEGIN:VCARD',
+          'VERSION:4.0',
+          'UID:taxi',
+          'EMAIL:mailto:dispatch@metro-taxi.example',
+          'TEL;VALUE=uri:tel:+49-30-5550100',
+          'END:VCARD',
+        ].join('\r\n'),
+      },
+      { url: 'https://dav.example.test/alex/contacts/broken.vcf', data: 'BEGIN:VCALENDAR' },
+    ],
+    { id: 'https://dav.example.test/alex/contacts/', name: 'Contacts' },
+  );
+  assert.deepEqual(contacts, [
+    {
+      contactId: 'https://dav.example.test/alex/contacts/sara.vcf',
+      etag: '"7"',
+      book: 'Contacts',
+      bookId: 'https://dav.example.test/alex/contacts/',
+      name: 'Sara Kim',
+      emails: ['sara@brightline.example'],
+      phones: ['+49 30 1234567'],
+      organization: 'Brightline Studio Production',
+      title: 'Producer',
+      birthday: '1990-04-12',
+      notes: 'Prefers calls; met at, the conference',
+    },
+    {
+      contactId: 'https://dav.example.test/alex/contacts/taxi.vcf',
+      book: 'Contacts',
+      bookId: 'https://dav.example.test/alex/contacts/',
+      name: 'dispatch@metro-taxi.example',
+      emails: ['dispatch@metro-taxi.example'],
+      phones: ['+49-30-5550100'],
+      organization: '',
+      title: '',
+      notes: '',
+    },
+  ]);
 });

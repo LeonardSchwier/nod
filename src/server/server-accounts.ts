@@ -45,6 +45,14 @@ const roles = {
     scheme: 'https',
     web: true,
   },
+  carddav: {
+    secure: 'https',
+    plain: 'http',
+    securePort: 443,
+    plainPort: 80,
+    scheme: 'https',
+    web: true,
+  },
 } as const;
 export type ServerRole = keyof typeof roles;
 export const serverRoles = Object.keys(roles) as ServerRole[];
@@ -79,7 +87,7 @@ export async function serverAddress(
   const value = typed.trim();
   const rule = roles[role];
   const label = serverLabel(role);
-  const example = `Enter the ${label} server, such as ${rule.web ? 'cal.example.com' : 'mail.example.com'}, or start it with ${rule.secure}:// or ${rule.plain}://.`;
+  const example = `Enter the ${label} server, such as ${rule.web ? 'dav.example.com' : 'mail.example.com'}, or start it with ${rule.secure}:// or ${rule.plain}://.`;
   if (!value || value.length > 2048 || /[?#]/.test(value)) throw new Error(example);
   const typedScheme = /^([a-z][a-z0-9+.-]*):\/\//i.exec(value)?.[1]?.toLowerCase();
   const scheme = typedScheme ?? rule.scheme;

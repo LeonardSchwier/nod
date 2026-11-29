@@ -619,7 +619,7 @@ export function AppDiscoveryDialog({
                     name={`server:${role}`}
                     required
                     maxLength={2048}
-                    placeholder={role === 'caldav' ? 'cal.example.com' : `${role}.example.com`}
+                    placeholder={role.endsWith('dav') ? 'dav.example.com' : `${role}.example.com`}
                     autoComplete="off"
                     spellCheck={false}
                     disabled={saving}

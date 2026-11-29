@@ -1,0 +1,17 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "carddav",
+  "version": "1.0.0",
+  "description": "Find and manage contacts in your own address books over CardDAV.",
+  "homepage": "https://www.rfc-editor.org/rfc/rfc6352",
+  "license": "Apache-2.0",
+  "extensions": {
+    "io.n8n.nod": {
+      "app": "./io.n8n.nod/app.json"
+    }
+  },
+  "author": {
+    "name": "LeonardSchwier",
+    "url": "https://github.com/LeonardSchwier"
+  }
+}
