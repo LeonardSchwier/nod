@@ -5219,6 +5219,7 @@ test('the computer starts without PostgreSQL unless a data move is pending, a fa
     'windows-damaged',
     'repaired',
     'stopped',
+    'signal',
   ]) {
     await t.test(outcome, async (t) => {
       const root = await mkdtemp(join(tmpdir(), 'nod-computer-ready-'));
@@ -5261,7 +5262,7 @@ test('the computer starts without PostgreSQL unless a data move is pending, a fa
         calls.push(args);
         if (args[0] === 'network' && args[1] === 'inspect') {
           const role = args[2].split('-')[1];
-          const index = ['control', 'workspace', 'browser'].indexOf(role);
+          const index = ['control', 'workspace', 'browser', 'signal'].indexOf(role);
           return JSON.stringify([
             {
               Driver: 'bridge',
@@ -5321,7 +5322,12 @@ test('the computer starts without PostgreSQL unless a data move is pending, a fa
         assets: root,
         identity,
         manifest: {
-          images: ['postgres', 'workspace', 'browser'].map((name) => ({
+          images: [
+            'postgres',
+            'workspace',
+            'browser',
+            ...(outcome === 'signal' ? ['signal'] : []),
+          ].map((name) => ({
             name,
             id: `sha256:${name}`,
           })),
@@ -5450,6 +5456,28 @@ test('the computer starts without PostgreSQL unless a data move is pending, a fa
         assert.equal(runs(names.browser), 2);
       } else assert.equal(runs(names.workspace), 1);
       assert.equal(error, undefined);
+      const signalRun = calls.find(
+        (command) =>
+          Array.isArray(command) && command[0] === 'run' && command.includes(names.signal),
+      );
+      assert.equal(
+        calls.some(
+          (command) => Array.isArray(command) && command.includes(`nod-signal-${identity}`),
+        ),
+        outcome === 'signal',
+      );
+      if (outcome === 'signal') {
+        assert.equal(prepared('signal'), 1);
+        for (const flag of [
+          ['--network', `nod-signal-${identity}`],
+          ['--cap-drop', 'ALL'],
+          ['--security-opt', 'no-new-privileges:true'],
+          ['--volume', `nod-signal-${identity}:/var/lib/signal-cli`],
+        ])
+          assert.equal(signalRun[signalRun.indexOf(flag[0]) + 1], flag[1]);
+        assert.ok(signalRun.includes('--read-only'));
+        assert.ok(!signalRun.includes(`nod-browser-${identity}`));
+      }
       assert.deepEqual(Object.keys(runtime).sort(), ['close', 'environment']);
       assert.deepEqual(Object.keys(runtime.environment).sort(), [
         'DOCKER_CONFIG',

@@ -776,11 +776,12 @@ export async function finishRuntime({
   const moving = database?.pendingMove === true;
   if (moving) loadImage('postgres');
   const names = computerNames(dataRoot);
+  const signalImage = manifest.images.some((item) => item.name === 'signal');
   for (const [role, subnet, bridge] of [
     ['control', '172.31.80.0/24', 'nod-control'],
     ['workspace', '172.31.81.0/24', 'nod-workspace'],
     ['browser', '172.31.82.0/24', 'nod-browser'],
-    ['signal', '172.31.83.0/24', 'nod-signal'],
+    ...(signalImage ? [['signal', '172.31.83.0/24', 'nod-signal']] : []),
   ]) {
     const name = `nod-${role}-${identity}`;
     await ensureNetwork(runDocker, { name, subnet, bridge });
@@ -790,7 +791,7 @@ export async function finishRuntime({
     browser: `nod-browser-${identity}`,
     workspace: `nod-workspace-${identity}`,
     tools: `nod-tools-${identity}`,
-    signal: `nod-signal-${identity}`,
+    ...(signalImage ? { signal: `nod-signal-${identity}` } : {}),
   };
   for (const volume of Object.values(volumes)) await runDocker(['volume', 'create', volume]);
   const image = (name) => manifest.images.find((item) => item.name === name).id;
@@ -812,7 +813,6 @@ export async function finishRuntime({
   await runDocker(['rm', '--force', names.postgres]).catch(() => {});
   loadImage('workspace');
   loadImage('browser');
-  const signalImage = manifest.images.some((item) => item.name === 'signal');
   if (signalImage) loadImage('signal');
   const wrapperRoot = join(controlRoot, 'bin');
   if (process.platform !== 'win32') {
