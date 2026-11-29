@@ -109,38 +109,46 @@ To configure and pair the channel in the app, clear all its environment variable
 
 ## Signal
 
-Nod talks to Signal through [signal-cli](https://github.com/AsamK/signal-cli), an unofficial Signal client, running as a local daemon. Nod reads new messages from its event stream and sends replies, typing status and reactions through its JSON-RPC interface. Signal is set up on a source install or self-hosted server, not in **Channels**. The **Channels** page shows its status.
+Nod links to your Signal account as a new device, like Signal Desktop. You write to Nod in **Note to Self**, and Nod replies there. Nod ignores your chats with other people, group chats and edited messages. Replies keep bold, italic, strikethrough and code formatting. Signal accepts files up to 100 MB.
 
-You can use Signal in two ways:
-
-- **Note to Self.** Link signal-cli to your own Signal account and write to Nod in **Note to Self**. Leave `SIGNAL_ALLOWED_NUMBER` empty. Nod ignores your chats with other people.
-- **A separate number.** Register signal-cli with its own number and write to it from your phone. Set `SIGNAL_ALLOWED_NUMBER` to your number. Nod ignores everyone else.
-
-Nod ignores group chats and edited messages. Replies keep bold, italic, strikethrough and code formatting.
+Nod uses [signal-cli](https://github.com/AsamK/signal-cli), an unofficial Signal client. It runs in its own container next to the workspace and browser, with no access to them. The Signal device keys stay in that container's storage on your computer or server. They never enter the model, the sandbox, analytics or chat.
 
 <Steps>
 
-1. Install [signal-cli](https://github.com/AsamK/signal-cli#installation). It needs Java 21 or newer, or use its native build.
+1. Open **Channels** in the sidebar, then select **Connect** on Signal.
 
-2. Link it to your account, or register a separate number by following the signal-cli instructions. To link, run this, then open Signal on your phone, go to **Settings** > **Linked devices** > **Link new device**, and scan the link it prints as a QR code:
+2. Confirm that you understand Signal doesn't officially support this connection, then select **Show QR code**.
 
-   ```sh title="Terminal"
-   signal-cli link -n "Nod"
-   ```
+3. In Signal on your phone, open **Settings** > **Linked devices** > **Link new device**, and scan the code. The code works for five minutes. If it expires, select **Start again**.
 
-3. Start the daemon on the same computer as Nod. Keep it on `127.0.0.1`: anyone who can reach it can send messages as your account.
+4. Open **Note to Self** in Signal and send Nod a message.
+
+</Steps>
+
+To disconnect, open Signal in **Channels** and select **Disconnect**. Nod signs the device out and deletes its keys. Also remove **Nod** from **Linked devices** on your phone.
+
+If signal-cli stops, Nod shows **Connection failed** with the reason and connects again on its own, waiting up to a minute between tries. Messages sent while Nod is stopped arrive after it reconnects.
+
+<details>
+<summary>Use your own signal-cli daemon instead</summary>
+
+If you already run signal-cli, for example with a separate Signal number for Nod, point Nod at its HTTP daemon. This works on a source install or self-hosted server.
+
+<Steps>
+
+1. Start the daemon. Keep it on `127.0.0.1`: anyone who can reach it can send messages as your account.
 
    ```sh title="Terminal"
    signal-cli --account +15551234567 daemon --http 127.0.0.1:8080
    ```
 
-4. Set `SIGNAL_HTTP_URL=http://127.0.0.1:8080` and `SIGNAL_ACCOUNT=+15551234567` in [Configuration](/deploy/configuration/#channels). For a separate number, also set `SIGNAL_ALLOWED_NUMBER`. Then [apply the configuration](/deploy/configuration/#apply-configuration-changes).
-
-5. Send Nod a message in Signal.
+2. Set `SIGNAL_HTTP_URL=http://127.0.0.1:8080` and `SIGNAL_ACCOUNT=+15551234567` in [Configuration](/deploy/configuration/#channels). With a separate number, set `SIGNAL_ALLOWED_NUMBER` to your own number; Nod then answers only that number in a private chat. Then [apply the configuration](/deploy/configuration/#apply-configuration-changes).
 
 </Steps>
 
-Run only one program per Signal account that reads from signal-cli, or messages may go to the other program. If signal-cli stops, Nod shows **Connection failed** with the reason and connects again on its own, waiting up to a minute between tries. If the event stream goes quiet for two minutes, Nod checks the daemon and reconnects if it doesn't answer. Signal accepts files up to 100 MB.
+Run only one program per Signal account that reads from signal-cli, or messages may go to the other program. If the event stream goes quiet for two minutes, Nod checks the daemon and reconnects if it doesn't answer.
+
+</details>
 
 ## Files and voice messages
 
@@ -196,7 +204,7 @@ If messages stop, open **Channels** and select **Reconnect** for Telegram or Wha
 
 Nod keeps one request open to Telegram, so messages arrive as soon as they're sent. Telegram can change its update numbers after seven days without messages. Nod stops using the saved update number after 24 hours without a received update. Telegram keeps pending updates for 24 hours.
 
-The Channels page checks status every five seconds while visible. During Telegram pairing, or with the WhatsApp connection panel open, it checks every two seconds. **Connecting** means WhatsApp is trying to reconnect. **Connection failed** shows a stopped connection and its reason. WhatsApp errors distinguish a signed-out device, a replaced connection, a rejected session or device version, and local storage or message errors. The connection panel shows the same reason. Connection failures also enter the local diagnostic log, without WhatsApp phone numbers, QR codes, or device keys. When the QR connection ignores an incoming WhatsApp message, the log records only a fixed reason, how WhatsApp addressed the chat (phone number, private ID or other), and how many similar messages it skipped. It records each reason and addressing type at most once a minute. The log never includes the message, the sender, or any number or ID.
+The Channels page checks status every five seconds while visible. During Telegram pairing, or with the WhatsApp or Signal connection panel open, it checks every two seconds. **Connecting** means WhatsApp is trying to reconnect. **Connection failed** shows a stopped connection and its reason. WhatsApp errors distinguish a signed-out device, a replaced connection, a rejected session or device version, and local storage or message errors. The connection panel shows the same reason. Connection failures also enter the local diagnostic log, without WhatsApp phone numbers, QR codes, or device keys. When the QR connection ignores an incoming WhatsApp message, the log records only a fixed reason, how WhatsApp addressed the chat (phone number, private ID or other), and how many similar messages it skipped. It records each reason and addressing type at most once a minute. The log never includes the message, the sender, or any number or ID.
 
 ## Answer approval questions
 
