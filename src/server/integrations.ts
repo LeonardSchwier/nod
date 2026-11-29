@@ -1,3 +1,4 @@
+import { isServerProtocol } from '../shared/app-definitions.ts';
 import { createHash, randomBytes } from 'node:crypto';
 import { basename } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -852,7 +853,13 @@ export async function createIntegrations(pool: Pool, options: IntegrationOptions
         accountName: connection.accountName?.slice(0, 150),
         accountEmail: connection.accountEmail?.slice(0, 320),
         access: connection.accessPaths?.length
-          ? [...new Set(connection.accessPaths.map((path) => path.kind))]
+          ? [
+              ...new Set(
+                connection.accessPaths.map((path) =>
+                  isServerProtocol(path.kind) ? 'mcp' : path.kind,
+                ),
+              ),
+            ]
           : ['api'],
         supportsTriggers: connection.supportsTriggers,
         triggersEnabled: connection.triggersEnabled,
