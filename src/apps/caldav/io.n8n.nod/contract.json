@@ -1,0 +1,30 @@
+{
+  "$schema": "https://nod.n8n.io/docs/schemas/apps/v1/contract.schema.json",
+  "source": "https://www.rfc-editor.org/rfc/rfc4791#section-4.2",
+  "type": "caldav",
+  "tool": {
+    "name": "calendar_list",
+    "description": "List the calendars in this account with their ids and names.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {},
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true
+    }
+  },
+  "input": {},
+  "output": {
+    "calendars": [
+      {
+        "id": "https://cal.example.test/calendars/alex/work/",
+        "name": "Work"
+      },
+      {
+        "id": "https://cal.example.test/calendars/alex/home/",
+        "name": "Home"
+      }
+    ]
+  }
+}

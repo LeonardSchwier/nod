@@ -7,7 +7,7 @@ import { api, ApiError, errorMessage } from '../lib/api';
 import { connectionUrl } from '../lib/connection-url';
 import { appConnectionAnalytics, takeAppConnectionAnalytics } from '../lib/analytics';
 import { desktopLinksAvailable, desktopRuntimeAvailable, openConnection } from '../lib/desktop';
-import { serverLabel } from '../../shared/server-labels';
+import { serverField, serverLabel } from '../../shared/server-labels';
 import {
   Button,
   Dialog,
@@ -616,14 +616,14 @@ export function AppDiscoveryDialog({
               {discovery.server.servers.map((role) => (
                 <Field
                   key={role}
-                  label={`${serverLabel(role)} server`}
+                  label={serverField(role)}
                   hint={discovery.hints?.[role]}
                 >
                   <Input
                     name={`server:${role}`}
                     required
                     maxLength={2048}
-                    placeholder={`${role}.example.com`}
+                    placeholder={role === 'caldav' ? 'cal.example.com' : `${role}.example.com`}
                     autoComplete="off"
                     spellCheck={false}
                     disabled={saving}

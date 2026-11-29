@@ -1,0 +1,28 @@
+{
+  "$schema": "https://nod.n8n.io/docs/schemas/apps/v1/app.schema.json",
+  "displayName": "Calendar (CalDAV)",
+  "icon": "./io.n8n.nod/icon.svg",
+  "categories": ["Calendar"],
+  "connection": {
+    "type": "caldav",
+    "authentication": ["password"],
+    "hints": {
+      "caldav": "Your calendar server, such as cal.example.com or https://cloud.example.com/remote.php/dav.",
+      "username": "The username you use for your calendar.",
+      "password": "Use an app password if your provider offers one."
+    }
+  },
+  "prompts": [
+    "What's on my calendar this week?",
+    "Add a call with Sara Kim on Thursday at 2 pm to my Work calendar."
+  ],
+  "requirements": [
+    "A calendar account with CalDAV access, such as Nextcloud, Fastmail, iCloud or Radicale, and its username and password or app password."
+  ],
+  "limitations": [
+    "Nod creates single events; it doesn't create repeating events or send invitations.",
+    "Changing or deleting a repeating event affects the whole series.",
+    "Nod checks the calendar when a task needs it; it does not send reminders.",
+    "Connections without TLS work only for servers on your own network."
+  ]
+}

@@ -585,7 +585,7 @@
           "properties": {
             "type": {
               "type": "string",
-              "enum": ["imap"]
+              "enum": ["imap", "caldav"]
             },
             "authentication": {
               "type": "array",
@@ -603,7 +603,7 @@
               "type": "object",
               "propertyNames": {
                 "type": "string",
-                "enum": ["imap", "smtp", "username", "password"]
+                "enum": ["imap", "smtp", "caldav", "username", "password"]
               },
               "additionalProperties": {
                 "type": "string",

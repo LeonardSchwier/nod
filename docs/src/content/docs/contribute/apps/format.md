@@ -109,7 +109,7 @@ The path contains slash-separated letters, digits, underscores, and hyphens. Nod
 
 Nod applies its address policy outside the manifest. Only n8n has the existing local-address exception and fixed localhost probe. Tokens go only to the saved address.
 
-## Owner-supplied mail server
+## Owner-supplied mail and calendar servers
 
 Use this connection shape for a mailbox the user hosts anywhere:
 
@@ -120,7 +120,7 @@ Use this connection shape for a mailbox the user hosts anywhere:
 }
 ```
 
-The Connect form asks for the IMAP and SMTP servers, the username and the password, and optionally a different SMTP login. Nod signs in to both servers before it saves the account, and offers the built-in mail tools. The read fixture uses `type: "imap"` and one of those tools, such as `mail_list_folders`, with its exact input schema. See [Your own email server](/connect/own-servers/) for the address and TLS policy.
+The Connect form asks for the IMAP and SMTP servers, the username and the password, and optionally a different SMTP login. Nod signs in to both servers before it saves the account, and offers the built-in mail tools. The read fixture uses `type: "imap"` and one of those tools, such as `mail_list_folders`, with its exact input schema. For a calendar, use `{ "type": "caldav", "authentication": ["password"] }`. The Connect form asks for the CalDAV address, the username and the password, and the fixture uses a calendar tool such as `calendar_list`. See [Your own email and calendar servers](/connect/own-servers/) for the address and TLS policy.
 
 ## HTTP API and CLI bindings
 
@@ -159,6 +159,7 @@ The keys name the fields that connection asks for. Any other key fails validatio
 | HTTP with `oauth2`                             | `clientId`                             |
 | CLI                                            | The names in its `environment`         |
 | Owner-supplied mail server                     | `imap`, `smtp`, `username`, `password` |
+| Owner-supplied calendar server                 | `caldav`, `username`, `password`       |
 
 A hint is fixed text from the app definition. It contains no value, and Nod shows it only for the connection the app defines.
 
@@ -189,7 +190,7 @@ Use a documented read tool. `input` must match its schema. `output` must contain
 
 The tool name must have one to 100 characters and must not start with `replace_`. The description must have one to 2,000 characters. Set `inputSchema.type` to `object`. The framework validates it as JSON Schema 2020-12. It then checks the sample input against every declared constraint, including patterns.
 
-This is the MCP fixture. Set `type: "mcp"` in new fixtures. Older v1 MCP fixtures without `type` remain valid. API fixtures use `type: "http"` and a `request`. Mail server fixtures use `type: "imap"` with a `tool` and `input` like the MCP fixture. CLI fixtures use `type: "cli"`, `argv`, `format`, and `timeoutSeconds`. See [API and CLI examples](/contribute/apps/api-and-cli/).
+This is the MCP fixture. Set `type: "mcp"` in new fixtures. Older v1 MCP fixtures without `type` remain valid. API fixtures use `type: "http"` and a `request`. Mail and calendar server fixtures use `type: "imap"` or `type: "caldav"` with a `tool` and `input` like the MCP fixture. CLI fixtures use `type: "cli"`, `argv`, `format`, and `timeoutSeconds`. See [API and CLI examples](/contribute/apps/api-and-cli/).
 
 The fixture must match the connection type. The loader also validates the normalized setup with the runtime access-path schema. Offline checks do not prove external availability. Provider acceptance remains required.
 
