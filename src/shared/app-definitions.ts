@@ -134,7 +134,7 @@ const oauthScopes = z
   )
   .optional();
 
-export const appServerProtocols = ['imap', 'caldav'] as const;
+export const appServerProtocols = ['imap', 'caldav', 'carddav'] as const;
 
 export function isServerProtocol(value: string): value is (typeof appServerProtocols)[number] {
   return (appServerProtocols as readonly string[]).includes(value);
@@ -202,6 +202,11 @@ export const appConnectionSchema = z.union([
     type: z.literal('caldav'),
     authentication: z.tuple([z.literal('password')]),
     hints: hints('caldav', 'username', 'password'),
+  }),
+  z.strictObject({
+    type: z.literal('carddav'),
+    authentication: z.tuple([z.literal('password')]),
+    hints: hints('carddav', 'username', 'password'),
   }),
 ]);
 

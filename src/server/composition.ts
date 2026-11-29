@@ -86,6 +86,7 @@ import { agentModels, defaultEffort, defaultModel } from '../shared/model-defaul
 import { createChatSdkTransport } from '../providers/chat-sdk/index.ts';
 import { createImapProvider } from '../providers/imap/index.ts';
 import { createCaldavProvider } from '../providers/caldav/index.ts';
+import { createCarddavProvider } from '../providers/carddav/index.ts';
 import { createWhatsAppLinkedTransport } from '../providers/chat-sdk/whatsapp.ts';
 import { combineMessagingTransports } from '../providers/chat-sdk/combined.ts';
 import { createChatSdkSetupVerifier } from '../providers/chat-sdk/settings.ts';
@@ -1378,6 +1379,7 @@ async function initializeApplication(
     serverAccounts: new Map([
       ['imap', createImapProvider()],
       ['caldav', createCaldavProvider()],
+      ['carddav', createCarddavProvider()],
     ]),
     runCli: runConnectedCli,
     verifyCli: runConnectedCli

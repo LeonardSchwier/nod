@@ -1,11 +1,11 @@
 ---
-title: Your own email and calendar servers
-description: Connect a mailbox over standard IMAP and SMTP and a calendar over CalDAV, and let Nod read and manage them.
+title: Your own email, calendar and contacts servers
+description: Connect a mailbox over standard IMAP and SMTP, a calendar over CalDAV and an address book over CardDAV, and let Nod read and manage them.
 sidebar:
   order: 4
 ---
 
-Nod connects to a mailbox over standard IMAP and SMTP, and to a calendar over CalDAV, such as those at your web host or a server you run yourself. You don't need Google or a Composio account. Nod is tested against standard IMAP, SMTP and CalDAV test servers, not against each hosted provider, so a provider with unusual sign-in rules may refuse the connection. Nod then shows the provider's reason.
+Nod connects to a mailbox over standard IMAP and SMTP, to a calendar over CalDAV and to an address book over CardDAV, such as those at your web host or a server you run yourself. You don't need Google or a Composio account. Nod is tested against standard IMAP, SMTP, CalDAV and CardDAV test servers, not against each hosted provider, so a provider with unusual sign-in rules may refuse the connection. Nod then shows the provider's reason.
 
 ## Connect a mailbox
 
@@ -65,6 +65,23 @@ Ask Nod about your calendar, such as "What's on my calendar this week?" or "Add 
 
 Creating, changing and deleting events go through the [trust check](/trust/approvals/). Nod changes or deletes an event only with the version tag (ETag) it read, and the server refuses the change if the event changed since, so Nod doesn't overwrite an edit you made elsewhere. If a server doesn't report version tags, Nod doesn't change or delete its events. Changing or deleting a repeating event affects the whole series.
 
+## Connect your contacts
+
+1. Open **Apps**, find **Contacts (CardDAV)** and select **Connect**.
+2. Enter your contacts server, such as `dav.example.com` or `https://cloud.example.com/remote.php/dav`, then your username and your password or app password.
+3. Select **Connect Contacts (CardDAV)**.
+
+Nod signs in and lists your address books before it saves anything. Addresses follow the same HTTPS rule as calendars.
+
+Ask Nod about people, such as "What's Sara Kim's phone number?" or "Add Metro Taxi to my contacts". Nod can:
+
+- list your address books;
+- find contacts by name, email, organization or phone number;
+- create a contact with a name, emails, phone numbers, organization, job title and notes;
+- change those fields, and delete contacts.
+
+Creating, changing and deleting contacts go through the [trust check](/trust/approvals/). As with events, Nod refuses to change or delete a contact that changed on the server since it read it. Fields Nod doesn't manage, such as addresses and photos, stay as they are.
+
 ## How your password is kept
 
 Nod keeps your username and password encrypted in Vault and uses them only to sign in to the servers you entered. They never enter the model, the sandbox, analytics or chat. Results and errors have your password removed.
@@ -76,6 +93,7 @@ Nod keeps your username and password encrypted in Vault and uses them only to si
 - Nod checks the mailbox when a task needs it. It doesn't watch for new mail or send notifications about it.
 - Nod uses the IMAP username, or else the SMTP username, as the sender address, so one of them must be an email address.
 - Nod creates single events. It doesn't create repeating events or send invitations, and it doesn't send reminders.
+- A contact search reads up to 5,000 contacts per address book.
 
 ## Related resources
 
