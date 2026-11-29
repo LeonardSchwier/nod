@@ -142,7 +142,7 @@ If you already run signal-cli, for example with a separate Signal number for Nod
    signal-cli --account +15551234567 daemon --http 127.0.0.1:8080
    ```
 
-2. Set `SIGNAL_HTTP_URL=http://127.0.0.1:8080` and `SIGNAL_ACCOUNT=+15551234567` in [Configuration](/deploy/configuration/#channels). With a separate number, set `SIGNAL_ALLOWED_NUMBER` to your own number; Nod then answers only that number in a private chat. Then [apply the configuration](/deploy/configuration/#apply-configuration-changes).
+2. Set `SIGNAL_HTTP_URL=http://127.0.0.1:8080` and `SIGNAL_ACCOUNT=+15551234567` in [Configuration](/deploy/configuration/#channels). On a [self-hosted server](/deploy/self-host/), Nod runs in a container where `127.0.0.1` is the container itself. Run the daemon where the server container can reach it, such as in the same Compose project on a network without published ports, and use that address. With a separate number, set `SIGNAL_ALLOWED_NUMBER` to your own number; Nod then answers only that number in a private chat. Then [apply the configuration](/deploy/configuration/#apply-configuration-changes).
 
 </Steps>
 
