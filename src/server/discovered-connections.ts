@@ -1,7 +1,17 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
-import { bundledApps, appAccessPath, type BundledApp } from './app-catalog.ts';
+import { bundledApps, appAccessPath, isServerApp, type BundledApp } from './app-catalog.ts';
+import { serverAddress, serverRoles, type ServerRole } from './server-accounts.ts';
+import type {
+  ServerAccountProvider,
+  ServerAddress,
+  ServerProtocol,
+} from '../ports/server-accounts.ts';
 import { appRequestUrl, appRequestHeaders } from './app-requests.ts';
-import { appEnvironmentNameSchema, appDefinitionSchema } from '../shared/app-definitions.ts';
+import {
+  appEnvironmentNameSchema,
+  appDefinitionSchema,
+  isServerProtocol,
+} from '../shared/app-definitions.ts';
 import { appAccessSchema } from './app-access.ts';
 import { isDeepStrictEqual } from 'node:util';
 import type { FastifyInstance } from 'fastify';
@@ -47,7 +57,20 @@ const proposalSchema = z.object({
   setupText: z.string().trim().min(1).max(500).optional(),
   connectionId: z.uuid().optional(),
 });
-type AccessPath = z.infer<typeof appAccessSchema> & { id: string; local?: boolean };
+type ServerPath = {
+  kind: ServerProtocol;
+  auth: 'password';
+  servers: Record<string, ServerAddress>;
+  id: string;
+};
+type AccessPath = (z.infer<typeof appAccessSchema> & { id: string; local?: boolean }) | ServerPath;
+function isServerPath(path: AccessPath): path is ServerPath {
+  return isServerProtocol(path.kind);
+}
+function endpointOf(path: AccessPath) {
+  if (isServerPath(path)) return Object.values(path.servers)[0]?.url ?? '';
+  return path.kind === 'cli' ? path.command : path.endpoint;
+}
 type AccountRow = {
   id: string;
   owner_id: string;
@@ -214,6 +237,8 @@ export async function createDiscoveredConnections(
     resumeConnection?: (turnId: string, service: string) => Promise<boolean>;
     local?: (origin: string) => { transport: DiscoveredTransport; oauth: DiscoveredOAuth };
     refresh?: () => void;
+    serverAccounts?: ReadonlyMap<ServerProtocol, ServerAccountProvider>;
+    resolveHost?: Parameters<typeof serverAddress>[2];
   },
 ) {
   const owner = options.ownerId;
@@ -221,7 +246,7 @@ export async function createDiscoveredConnections(
   function connection(path: AccessPath): AnalyticsConnection {
     return {
       connection_method: path.kind,
-      ...(path.kind === 'cli' ? {} : { endpoint: path.endpoint }),
+      ...(path.kind === 'cli' ? {} : { endpoint: endpointOf(path) }),
       ...(options.analyticsConsent
         ? { consentRevision: options.analyticsConsent().revision ?? 'disabled' }
         : {}),
@@ -328,7 +353,7 @@ export async function createDiscoveredConnections(
       accessPaths: row.paths.map((path) => ({
         id: path.id,
         kind: path.kind,
-        endpoint: path.kind === 'cli' ? path.command : path.endpoint,
+        endpoint: endpointOf(path),
       })),
     }));
   }
@@ -373,6 +398,8 @@ export async function createDiscoveredConnections(
   ) {
     const parsed = proposalSchema.parse(input);
     const reviewed = apps.get(parsed.service);
+    if (reviewed && isServerApp(reviewed))
+      throw error(`Connect ${reviewed.name} from Apps with its server details.`, 409);
     if (
       reviewed &&
       !reviewed.instancePath &&
@@ -458,7 +485,7 @@ export async function createDiscoveredConnections(
   }
   const locals = new Map<string, { transport: DiscoveredTransport; oauth: DiscoveredOAuth }>();
   function via(path: AccessPath) {
-    if (path.kind === 'cli' || !path.local)
+    if (path.kind === 'cli' || isServerPath(path) || !path.local)
       return { transport: options.transport, oauth: options.oauth };
     if (!options.local) throw error('Connections to local addresses are unavailable.', 503);
     const origin = new URL(path.endpoint).origin;
@@ -622,6 +649,80 @@ export async function createDiscoveredConnections(
       );
     }
   }
+  async function serverSetup(id: string, input: unknown) {
+    const parsed = z
+      .object({
+        servers: z.record(z.string(), z.string().trim().min(1).max(2048)),
+        username: z.string().trim().min(1).max(320),
+        password: z.string().min(1).max(8192),
+        logins: z
+          .record(
+            z.string(),
+            z
+              .object({
+                username: z.string().trim().min(1).max(320),
+                password: z.string().min(1).max(8192),
+              })
+              .strict(),
+          )
+          .optional(),
+      })
+      .strict()
+      .parse(input);
+    const pending = await proposal(id);
+    const app = apps.get(pending.service);
+    if (!app || !isServerApp(app) || pending.paths.length)
+      throw error('This connection does not take server details.');
+    const found = options.serverAccounts?.get(app.kind);
+    if (!found) throw error('This server connection is unavailable.', 503);
+    if (Object.keys(parsed.servers).sort().join() !== [...found.servers].sort().join())
+      throw error('Enter each server address.');
+    const servers: Record<string, ServerAddress> = {};
+    for (const role of found.servers) {
+      if (!(serverRoles as readonly string[]).includes(role))
+        throw error('This server connection is unavailable.', 503);
+      servers[role] = await serverAddress(
+        role as ServerRole,
+        parsed.servers[role],
+        options.resolveHost,
+      ).catch((cause: unknown) => {
+        throw error(cause instanceof Error ? cause.message : String(cause));
+      });
+    }
+    if (Object.keys(parsed.logins ?? {}).some((role) => !found.servers.slice(1).includes(role)))
+      throw error('A separate login is only possible for the additional servers.');
+    const login = {
+      username: parsed.username,
+      password: parsed.password,
+      ...(parsed.logins && Object.keys(parsed.logins).length ? { logins: parsed.logins } : {}),
+    };
+    const passwords = [
+      login.password,
+      ...Object.values(login.logins ?? {}).map((item) => item.password),
+    ];
+    const path: ServerPath = { kind: app.kind, auth: 'password', servers, id: pending.id };
+    track({ paths: [path] }, 'started');
+    try {
+      await found.verify(servers, login, AbortSignal.timeout(90_000));
+    } catch (cause) {
+      track({ paths: [path] }, 'failed', 'verification_failed', {
+        step: 'read_test',
+        error: cause,
+        path,
+      });
+      throw error(
+        `The connection could not be verified: ${String(passwords.reduce<unknown>((value, secret) => redact(value, secret), cause instanceof Error ? cause.message : String(cause)))}`,
+        409,
+      );
+    }
+    const updated = await pool.query(
+      `UPDATE discovered_connection_proposals SET paths=$3
+       WHERE id=$1 AND owner_id=$2 AND expires_at>now() AND paths='[]'::jsonb`,
+      [id, owner, JSON.stringify([path])],
+    );
+    if (!updated.rowCount) throw error('This connection request expired.', 409);
+    return save({ ...pending, paths: [path] }, login.username, JSON.stringify(login));
+  }
   function official(service: string, connectionId?: string) {
     const server = apps.get(service);
     if (!server) throw error('This service is unavailable.', 404);
@@ -637,8 +738,12 @@ export async function createDiscoveredConnections(
       ...(connectionId ? { connectionId } : {}),
     };
   }
+  function needsSetupForm(service: string) {
+    const app = apps.get(service);
+    return Boolean(app && (app.instancePath || isServerApp(app)));
+  }
   async function signIn(service: string, turn?: TurnRef, connectionId?: string) {
-    if (apps.get(service)?.instancePath) return addressProposal(service, turn, connectionId);
+    if (needsSetupForm(service)) return addressProposal(service, turn, connectionId);
     return propose(official(service, connectionId), turn);
   }
   async function authorize(
@@ -663,8 +768,7 @@ export async function createDiscoveredConnections(
         ...(await beginOAuth(pending.id, { restart: true, returnTo }, hash)),
       };
     }
-    if (apps.get(service)?.instancePath)
-      return addressProposal(service, undefined, connectionId, returnTo);
+    if (needsSetupForm(service)) return addressProposal(service, undefined, connectionId, returnTo);
     const { id, name } = await create(official(service, connectionId), undefined, returnTo);
     const server = apps.get(service)!;
     const access = appAccessPath(server);
@@ -805,6 +909,9 @@ export async function createDiscoveredConnections(
       .parse(input);
     const pending = await proposal(id);
     if (pending.paths[0]?.auth === 'oauth') throw error('Use the service sign-in link.');
+    const reviewedApp = apps.get(pending.service);
+    if ((reviewedApp && isServerApp(reviewedApp)) || pending.paths.some(isServerPath))
+      throw error('Enter the server details in the setup form.');
     const names = pending.paths.find((path) => path.kind === 'cli')?.env ?? [];
     if (
       typeof entered === 'object'
@@ -829,7 +936,7 @@ export async function createDiscoveredConnections(
           if (!tools.length) throw new Error('The server listed no tools.');
         } else if (path.kind === 'http') {
           await verifyHttp(path, token);
-        } else if (path.testArgv) {
+        } else if (path.kind === 'cli' && path.testArgv) {
           if (!options.verifyCli) throw error('The app connection check is unavailable.', 503);
           const environment =
             path.env.length > 1
@@ -1257,6 +1364,30 @@ export async function createDiscoveredConnections(
     if (allowStale && entry.ready) return entry.ready;
     return cached && allowStale ? value.catch(() => cached.value) : value;
   }
+  function provider(path: ServerPath) {
+    const found = options.serverAccounts?.get(path.kind);
+    if (!found) throw error('This server connection is unavailable.', 503);
+    return found;
+  }
+  function credentials(secret: string) {
+    const login = z.object({ username: z.string().min(1), password: z.string().min(1) });
+    return login
+      .extend({ logins: z.record(z.string(), login).optional() })
+      .parse(JSON.parse(secret));
+  }
+  async function toolCatalog(
+    row: AccountRow,
+    path: Extract<AccessPath, { kind: 'mcp' }> | ServerPath,
+    signal?: AbortSignal,
+    allowStale = false,
+  ): Promise<DiscoveredCatalog> {
+    if (!isServerPath(path)) return catalog(row, path, signal, allowStale);
+    const found = provider(path);
+    return {
+      tools: found.tools,
+      ...(found.instructions ? { instructions: found.instructions } : {}),
+    };
+  }
   async function tokenFor(
     row: AccountRow,
     path: AccessPath,
@@ -1382,6 +1513,13 @@ export async function createDiscoveredConnections(
     const row = rows.rows[0];
     if (!row) throw error('This service is unavailable.', 404);
     const reviewed = apps.get(service);
+    if (reviewed && isServerApp(reviewed))
+      return addressProposal(
+        service,
+        undefined,
+        row.reconnect_required && !newAccount ? row.id : undefined,
+        returnTo,
+      );
     if (reviewed && !reviewed.instancePath) {
       const { id, name } = await create(
         official(service, row.reconnect_required && !newAccount ? row.id : undefined),
@@ -1391,7 +1529,9 @@ export async function createDiscoveredConnections(
       return { name, url: `/apps?connect=${id}` };
     }
     const localOrigin = row.paths.flatMap((path) =>
-      path.kind !== 'cli' && path.local ? [new URL(path.endpoint).origin] : [],
+      path.kind !== 'cli' && !isServerPath(path) && path.local
+        ? [new URL(path.endpoint).origin]
+        : [],
     )[0];
     const { id, name } = await create(
       {
@@ -1399,6 +1539,7 @@ export async function createDiscoveredConnections(
         name: row.name,
         ...(row.reconnect_required && !newAccount ? { connectionId: row.id } : {}),
         paths: row.paths.map((path) => {
+          if (isServerPath(path)) throw error('Connect this account again from Apps.', 409);
           if (path.kind === 'cli') {
             if (!path.source || !path.env) throw error('Ask Nod to set up this CLI again.', 409);
             return {
@@ -1461,7 +1602,7 @@ export async function createDiscoveredConnections(
       rows.map(async (row) => {
         const paths = await Promise.all(
           row.paths.map(async (path) => {
-            if (path.kind !== 'mcp')
+            if (path.kind === 'http' || path.kind === 'cli')
               return {
                 id: path.id,
                 kind: path.kind,
@@ -1479,7 +1620,7 @@ export async function createDiscoveredConnections(
                     : {}),
               };
             try {
-              const { tools: available, instructions } = await catalog(row, path, signal);
+              const { tools: available, instructions } = await toolCatalog(row, path, signal);
               const accountMatch =
                 score(row.service) || score(row.name) || score(row.display_name ?? '');
               const matching = available
@@ -1492,7 +1633,7 @@ export async function createDiscoveredConnections(
               return {
                 id: path.id,
                 kind: path.kind,
-                endpoint: path.endpoint,
+                endpoint: endpointOf(path),
                 ...(instructions ? { instructions } : {}),
                 ...(accountMatch
                   ? {
@@ -1508,7 +1649,12 @@ export async function createDiscoveredConnections(
               };
             } catch {
               signal?.throwIfAborted();
-              return { id: path.id, kind: path.kind, endpoint: path.endpoint, unavailable: true };
+              return {
+                id: path.id,
+                kind: path.kind,
+                endpoint: endpointOf(path),
+                unavailable: true,
+              };
             }
           }),
         );
@@ -1535,9 +1681,9 @@ export async function createDiscoveredConnections(
     const loaded = await Promise.all(
       rows.flatMap((row) =>
         row.paths.flatMap((path) =>
-          path.kind === 'mcp'
+          path.kind === 'mcp' || isServerPath(path)
             ? [
-                catalog(row, path, AbortSignal.timeout(20_000), true).then(
+                toolCatalog(row, path, AbortSignal.timeout(20_000), true).then(
                   ({ tools, instructions }): ConnectedMcpServer => ({
                     connectionId: row.id,
                     pathId: path.id,
@@ -1595,7 +1741,7 @@ export async function createDiscoveredConnections(
       const timeoutSeconds = z.number().int().min(1).optional().parse(args.timeoutSeconds);
       return { row, call: { kind: 'cli' as const, path, argv, timeoutSeconds } };
     }
-    if (action !== 'CONNECTED_MCP_CALL' || path.kind !== 'mcp')
+    if (action !== 'CONNECTED_MCP_CALL' || (path.kind !== 'mcp' && !isServerPath(path)))
       throw error('Choose an MCP access path.');
     const tool = z.string().min(1).max(150).parse(args.tool);
     const input = z.record(z.string(), z.unknown()).parse(args.input ?? {});
@@ -1642,17 +1788,17 @@ export async function createDiscoveredConnections(
         verifiedBinding,
       };
     if (call.kind !== 'mcp') throw error('Choose an MCP access path.');
-    const { tools } = await catalog(row, call.path, signal);
+    const listed = (await toolCatalog(row, call.path, signal)).tools;
     await assertBinding(row);
     signal?.throwIfAborted();
-    const matches = tools.filter((tool) => tool.name === call.tool);
+    const matches = listed.filter((tool) => tool.name === call.tool);
     if (matches.length !== 1)
       throw error('The selected MCP tool is unavailable in this connection’s tool list.', 409);
     return {
       account: {
         ...account,
         method: call.path.kind,
-        endpoint: call.path.endpoint,
+        endpoint: endpointOf(call.path),
       },
       tool: matches[0]!,
       verifiedBinding,
@@ -1693,6 +1839,40 @@ export async function createDiscoveredConnections(
           await assertBinding(row, expectedBinding);
           signal?.throwIfAborted();
           secrets.push(token);
+          if (isServerPath(path)) {
+            const login = credentials(token);
+            secrets.push(
+              login.password,
+              ...Object.values(login.logins ?? {}).map((item) => item.password),
+            );
+            if (call.kind !== 'mcp' || !isServerPath(call.path))
+              throw error('Choose an MCP access path.');
+            for (const [role, address] of Object.entries(call.path.servers)) {
+              if (!address.local) continue;
+              const current = await serverAddress(
+                role as ServerRole,
+                address.url,
+                options.resolveHost,
+              ).catch(() => undefined);
+              if (!current?.local)
+                throw Object.assign(
+                  error(
+                    `The ${role.toUpperCase()} server no longer resolves to your own network, so Nod did not connect. Connect the account again.`,
+                    409,
+                  ),
+                  { notRun: true },
+                );
+            }
+            return hide(
+              await provider(call.path).call(
+                call.path.servers,
+                login,
+                call.tool,
+                call.input,
+                signal,
+              ),
+            );
+          }
           const environment =
             path.kind !== 'cli' || !path.env
               ? {}
@@ -1719,7 +1899,8 @@ export async function createDiscoveredConnections(
               call.timeoutSeconds,
               signal,
             );
-          } else
+          } else {
+            if (isServerPath(call.path)) throw error('Choose an MCP access path.');
             result = await via(call.path).transport.callTool(
               call.path.endpoint,
               headers(call.path, token),
@@ -1727,6 +1908,7 @@ export async function createDiscoveredConnections(
               call.input,
               signal,
             );
+          }
           if (call.kind === 'cli') {
             const { stdout: _stdout, stderr: _stderr, ...value } = result as ConnectedCliResult;
             return hide(value);
@@ -1740,6 +1922,8 @@ export async function createDiscoveredConnections(
       signal?.throwIfAborted();
       if (!token || cause instanceof DiscoveredConnectionError || cause instanceof z.ZodError)
         throw cause;
+      if (isServerPath(path))
+        throw error(String(hide(cause instanceof Error ? cause.message : String(cause))), 502);
       const message =
         path.kind === 'http'
           ? 'The connected API request failed'
@@ -1867,11 +2051,15 @@ export async function createDiscoveredConnections(
           : undefined;
       const address = apps.get(row.service)?.instancePath && !row.paths.length;
       const localAddress = address ? await nearby(row.service) : undefined;
+      const reviewedApp = apps.get(row.service);
+      const serverApp = reviewedApp && isServerApp(reviewedApp) ? reviewedApp : undefined;
       const catalogApp = Boolean(
-        apps.get(row.service) &&
+        reviewedApp &&
         (address ||
+          serverApp ||
           row.paths.every((path) => {
-            const app = apps.get(row.service)!;
+            const app = reviewedApp;
+            if (isServerPath(path)) return false;
             if (app.instancePath) return path.kind === 'mcp';
             const { id: _id, local: _local, ...saved } = path;
             return isDeepStrictEqual(saved, appAccessPath(app));
@@ -1887,43 +2075,67 @@ export async function createDiscoveredConnections(
             ? (apps.get(row.service) as Extract<BundledApp, { kind: 'cli' }>).environment
             : undefined,
         ...(address ? { needsAddress: true, localAddress } : {}),
+        ...(serverApp && !row.paths.length
+          ? {
+              server: {
+                protocol: serverApp.kind,
+                servers: options.serverAccounts?.get(serverApp.kind)?.servers ?? [],
+              },
+            }
+          : {}),
         oauthStatus: row.oauth_status === 'completing' ? 'pending' : row.oauth_status,
         oauthError: row.oauth_error ?? undefined,
         authorizationUrl,
         attempt,
-        callbackUrl: row.paths.some((path) => path.kind !== 'cli' && path.clientIdRequired)
+        callbackUrl: row.paths.some(
+          (path) => path.kind !== 'cli' && !isServerPath(path) && path.clientIdRequired,
+        )
           ? callbackUrl()
           : undefined,
         setupUrl: row.setup_url,
         setupText: row.setup_text,
         paths: row.paths.map((path) =>
-          path.kind === 'cli'
+          isServerPath(path)
             ? {
                 kind: path.kind,
-                command: path.command,
                 auth: path.auth,
-                env: path.env,
-                source: path.source,
-                ...(path.testArgv ? { testArgv: path.testArgv } : {}),
+                endpoint: endpointOf(path),
               }
-            : {
-                kind: path.kind,
-                endpoint: path.endpoint,
-                auth: path.auth,
-                ...(path.testPath ? { testPath: path.testPath } : {}),
-                ...(path.kind === 'http'
-                  ? {
-                      apiKeyHeader: path.apiKeyHeader,
-                      testMethod: path.testMethod,
-                      testBody: path.testBody,
-                    }
-                  : {}),
-                ...(path.scope ? { scope: path.scope } : {}),
-                ...(path.clientIdRequired ? { clientIdRequired: path.clientIdRequired } : {}),
-              },
+            : path.kind === 'cli'
+              ? {
+                  kind: path.kind,
+                  command: path.command,
+                  auth: path.auth,
+                  env: path.env,
+                  source: path.source,
+                  ...(path.testArgv ? { testArgv: path.testArgv } : {}),
+                }
+              : {
+                  kind: path.kind,
+                  endpoint: path.endpoint,
+                  auth: path.auth,
+                  ...(path.testPath ? { testPath: path.testPath } : {}),
+                  ...(path.kind === 'http'
+                    ? {
+                        apiKeyHeader: path.apiKeyHeader,
+                        testMethod: path.testMethod,
+                        testBody: path.testBody,
+                      }
+                    : {}),
+                  ...(path.scope ? { scope: path.scope } : {}),
+                  ...(path.clientIdRequired ? { clientIdRequired: path.clientIdRequired } : {}),
+                },
         ),
       });
     });
+    app.post<{ Params: { id: string } }>(
+      '/api/apps/discovery/:id/server',
+      { bodyLimit: 16_384 },
+      async (request, reply) =>
+        reply
+          .header('Cache-Control', 'no-store')
+          .send(await serverSetup(request.params.id, request.body)),
+    );
     app.post<{ Params: { id: string } }>(
       '/api/apps/discovery/:id/instance',
       async (request, reply) =>

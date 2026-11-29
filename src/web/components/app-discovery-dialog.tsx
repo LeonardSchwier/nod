@@ -27,6 +27,7 @@ type Discovery = {
   service?: string;
   needsAddress?: boolean;
   localAddress?: string;
+  server?: { protocol: string; servers: string[] };
   oauthStatus?: 'pending' | 'connected' | 'cancelled' | 'failed' | null;
   oauthError?: string;
   authorizationUrl?: string;
@@ -231,6 +232,52 @@ export function AppDiscoveryDialog({
     } catch (cause) {
       if (controller.signal.aborted) return;
       for (const input of form.querySelectorAll('input[type="password"], input[data-secret-input]'))
+        if (input instanceof HTMLInputElement) input.value = '';
+      setError(errorMessage(cause));
+    } finally {
+      if (action.current === controller) action.current = null;
+      if (!controller.signal.aborted) setSaving(false);
+    }
+  }
+
+  async function connectServer(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (action.current || !discovery?.server) return;
+    beginAnalytics();
+    const form = event.currentTarget;
+    const values = new FormData(form);
+    const controller = new AbortController();
+    action.current = controller;
+    setSaving(true);
+    setError('');
+    try {
+      await api(`/api/apps/discovery/${encodeURIComponent(id)}/server`, {
+        method: 'POST',
+        body: JSON.stringify({
+          servers: Object.fromEntries(
+            discovery.server.servers.map((role) => [
+              role,
+              String(values.get(`server:${role}`) ?? '').trim(),
+            ]),
+          ),
+          username: String(values.get('username') ?? '').trim(),
+          password: String(values.get('password') ?? ''),
+          logins: Object.fromEntries(
+            discovery.server.servers.slice(1).flatMap((role) => {
+              const username = String(values.get(`login:${role}:username`) ?? '').trim();
+              const password = String(values.get(`login:${role}:password`) ?? '');
+              return username || password ? [[role, { username, password }]] : [];
+            }),
+          ),
+        }),
+        signal: controller.signal,
+      });
+      if (controller.signal.aborted) return;
+      form.reset();
+      finish();
+    } catch (cause) {
+      if (controller.signal.aborted) return;
+      for (const input of form.querySelectorAll('input[type="password"]'))
         if (input instanceof HTMLInputElement) input.value = '';
       setError(errorMessage(cause));
     } finally {
@@ -497,7 +544,9 @@ export function AppDiscoveryDialog({
                     ? 'MCP server'
                     : path.kind === 'http'
                       ? 'HTTP API'
-                      : 'Command-line tool'}
+                      : path.kind === 'cli'
+                        ? 'Command-line tool'
+                        : `${path.kind.toUpperCase()} server`}
                 </span>
                 <strong>{path.endpoint ?? path.command}</strong>
                 {path.source && (
@@ -544,7 +593,75 @@ export function AppDiscoveryDialog({
         )}
         {!discovery && !loadError && <Loading />}
         {discovery &&
-          (discovery.needsAddress && discovery.oauthStatus !== 'pending' ? (
+          (discovery.server ? (
+            <form onSubmit={(event) => void connectServer(event)} autoComplete="off">
+              {discovery.server.servers.map((role) => (
+                <Field
+                  key={role}
+                  label={`${role.toUpperCase()} server`}
+                  hint={discovery.hints?.[role]}
+                >
+                  <Input
+                    name={`server:${role}`}
+                    required
+                    maxLength={2048}
+                    placeholder={`${role}.example.com`}
+                    autoComplete="off"
+                    spellCheck={false}
+                    disabled={saving}
+                  />
+                </Field>
+              ))}
+              <Field label="Username" hint={discovery.hints?.username}>
+                <Input
+                  name="username"
+                  required
+                  maxLength={320}
+                  autoComplete="off"
+                  spellCheck={false}
+                  disabled={saving}
+                />
+              </Field>
+              <Field label="Password" hint={discovery.hints?.password}>
+                <Input
+                  name="password"
+                  type="password"
+                  required
+                  maxLength={8192}
+                  autoComplete="off"
+                  spellCheck={false}
+                  disabled={saving}
+                />
+              </Field>
+              {discovery.server.servers.slice(1).map((role) => (
+                <details className="app-discovery-methods" key={role}>
+                  <summary>Use a different login for the {role.toUpperCase()} server</summary>
+                  <Field label={`${role.toUpperCase()} username`}>
+                    <Input
+                      name={`login:${role}:username`}
+                      maxLength={320}
+                      autoComplete="off"
+                      spellCheck={false}
+                      disabled={saving}
+                    />
+                  </Field>
+                  <Field label={`${role.toUpperCase()} password`}>
+                    <Input
+                      name={`login:${role}:password`}
+                      type="password"
+                      maxLength={8192}
+                      autoComplete="off"
+                      spellCheck={false}
+                      disabled={saving}
+                    />
+                  </Field>
+                </details>
+              ))}
+              <Button type="submit" disabled={saving}>
+                {saving ? 'Checking…' : `Connect ${discovery.name}`}
+              </Button>
+            </form>
+          ) : discovery.needsAddress && discovery.oauthStatus !== 'pending' ? (
             <form onSubmit={(event) => void connect(event)} autoComplete="off">
               <Field
                 label={`Your ${discovery.name} address`}

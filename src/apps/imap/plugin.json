@@ -1,0 +1,17 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "imap",
+  "version": "1.0.0",
+  "description": "Read, organize and send email from your own mailbox over IMAP and SMTP.",
+  "homepage": "https://www.rfc-editor.org/rfc/rfc9051",
+  "license": "Apache-2.0",
+  "extensions": {
+    "io.n8n.nod": {
+      "app": "./io.n8n.nod/app.json"
+    }
+  },
+  "author": {
+    "name": "LeonardSchwier",
+    "url": "https://github.com/LeonardSchwier"
+  }
+}

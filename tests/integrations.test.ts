@@ -73,6 +73,7 @@ import {
 import { createAgentRuntime } from '../src/runtime/index.ts';
 import { createDiscoveredOAuth } from '../src/providers/discovered/oauth.ts';
 import { createDiscoveredConnections } from '../src/server/discovered-connections.ts';
+import { imapTools } from '../src/providers/imap/index.ts';
 import { transaction } from '../src/server/transaction.ts';
 import { registerLocalAccess } from '../src/server/access.ts';
 import { createIntegrations, initializeIntegrationSchema } from '../src/server/integrations.ts';
@@ -16470,5 +16471,215 @@ test(
     assert.equal(response.statusCode, 200, response.body);
     assert.equal(removed, account.connectionId);
     assert.equal((await f.service.activitySources()).length, 0);
+  },
+);
+
+test(
+  'IMAP mail setup checks the owner-entered servers and login, keeps the password out, and calls tools through the mail provider',
+  { skip: !process.env.TEST_DATABASE_URL },
+  async (t) => {
+    const database = await hostedDatabase();
+    const server = Fastify();
+    t.after(async () => {
+      await server.close();
+      await database.close();
+    });
+    const ownerId = 'synthetic-owner';
+    const password = 'synthetic-mail-app-password';
+    const verified: Array<Record<string, unknown>> = [];
+    const logins: unknown[] = [];
+    const smtpPassword = 'synthetic-smtp-app-password';
+    const called: Array<{ tool: string; input: unknown; login: unknown }> = [];
+    let refuse = false;
+    let failCall = false;
+    let homeAddress = '192.168.1.20';
+    const provider: import('../src/ports/server-accounts.ts').ServerAccountProvider = {
+      protocol: 'imap',
+      servers: ['imap', 'smtp'],
+      tools: imapTools,
+      async verify(servers, login) {
+        verified.push(servers);
+        logins.push(login);
+        if (refuse) throw new Error(`LOGIN failed for ${login.username} with ${login.password}`);
+      },
+      async call(_servers, login, tool, input) {
+        called.push({ tool, input, login });
+        if (failCall) throw new Error(`The IMAP request failed: NO for ${login.password}`);
+        return {
+          folders: [{ path: 'INBOX', name: 'INBOX' }],
+          echoed: [login.password, login.logins?.smtp?.password],
+        };
+      },
+    };
+    const discovered = await createDiscoveredConnections(database.pool, {
+      ownerId,
+      baseUrl: 'http://localhost:4310',
+      grantVault: await createAppGrantVault(database.pool, {
+        ownerId,
+        keyStore: installationKeyStore,
+      }),
+      transport: createDiscoveredTransport(async () => assert.fail('Mail does not use HTTP.')),
+      oauth: {
+        begin: async () => assert.fail('Mail does not start OAuth.'),
+        finish: async () => assert.fail('Mail does not finish OAuth.'),
+        refresh: async () => assert.fail('Mail does not refresh OAuth.'),
+      },
+      serverAccounts: new Map([['imap', provider]]),
+      resolveHost: async (host) =>
+        host === 'mail.home.arpa'
+          ? [{ address: homeAddress, family: 4 }]
+          : ['imap.example.com', 'smtp.example.com'].includes(host)
+            ? [{ address: '93.184.216.34', family: 4 }]
+            : Promise.reject(new Error('ENOTFOUND')),
+    });
+    discovered.registerRoutes(server);
+
+    await assert.rejects(
+      discovered.propose({
+        service: 'imap',
+        name: 'Email (IMAP/SMTP)',
+        paths: [
+          { kind: 'http', endpoint: 'https://imap.example.com', auth: 'bearer', testPath: '/' },
+        ],
+      }),
+      /from Apps with its server details/,
+    );
+    const { url } = await discovered.signIn('imap');
+    const id = new URL(url, 'http://localhost:4310').searchParams.get('connect')!;
+    const setup = await server.inject(`/api/apps/discovery/${id}`);
+    assert.equal(setup.statusCode, 200, setup.body);
+    assert.equal(setup.json().catalogApp, true);
+    assert.deepEqual(setup.json().server, { protocol: 'imap', servers: ['imap', 'smtp'] });
+    const connect = (servers: Record<string, string>) =>
+      server.inject({
+        method: 'POST',
+        url: `/api/apps/discovery/${id}/server`,
+        payload: { servers, username: 'alex@example.test', password },
+      });
+    for (const servers of [
+      { imap: 'ftp://imap.example.com', smtp: 'smtp.example.com' },
+      { imap: 'imap.example.com/inbox', smtp: 'smtp.example.com' },
+      { imap: 'unknown.example.test', smtp: 'smtp.example.com' },
+      { imap: 'imap.example.com' },
+    ] as Array<Record<string, string>>) {
+      const refused = await connect(servers);
+      assert.equal(refused.statusCode, 400, refused.body);
+    }
+    assert.equal(verified.length, 0);
+
+    refuse = true;
+    const denied = await connect({ imap: 'imap.example.com', smtp: 'smtp.example.com' });
+    assert.equal(denied.statusCode, 409, denied.body);
+    assert.match(denied.body, /LOGIN failed/);
+    assert(!denied.body.includes(password));
+    assert.deepEqual(verified.at(-1), {
+      imap: { url: 'imaps://imap.example.com:993', local: false },
+      smtp: { url: 'smtp://smtp.example.com:587', local: false },
+    });
+    assert.equal((await database.pool.query('SELECT id FROM discovered_connections')).rowCount, 0);
+
+    const misplaced = await server.inject({
+      method: 'POST',
+      url: `/api/apps/discovery/${id}/server`,
+      payload: {
+        servers: { imap: 'imap.example.com', smtp: 'smtp.example.com' },
+        username: 'alex@example.test',
+        password,
+        logins: { imap: { username: 'other', password: smtpPassword } },
+      },
+    });
+    assert.equal(misplaced.statusCode, 400, misplaced.body);
+    refuse = false;
+    const saved = await server.inject({
+      method: 'POST',
+      url: `/api/apps/discovery/${id}/server`,
+      payload: {
+        servers: { imap: 'imap://mail.home.arpa:3143', smtp: 'smtp://mail.home.arpa:3025' },
+        username: 'alex@example.test',
+        password,
+        logins: { smtp: { username: 'alex-smtp', password: smtpPassword } },
+      },
+    });
+    assert.equal(saved.statusCode, 200, saved.body);
+    assert.deepEqual(logins.at(-1), {
+      username: 'alex@example.test',
+      password,
+      logins: { smtp: { username: 'alex-smtp', password: smtpPassword } },
+    });
+    assert.deepEqual(verified.at(-1), {
+      imap: { url: 'imap://mail.home.arpa:3143', local: true },
+      smtp: { url: 'smtp://mail.home.arpa:3025', local: true },
+    });
+    const rows = JSON.stringify(
+      (await database.pool.query('SELECT * FROM discovered_connections')).rows,
+    );
+    assert(!rows.includes(password) && !rows.includes(smtpPassword));
+    const listed = (await discovered.list()).find((app) => app.slug === 'imap')!;
+    assert.equal(listed.accountName, 'alex@example.test');
+    const account = (await discovered.search('mail', listed.connectionId)).accounts[0];
+    const path = account.paths[0] as {
+      id: string;
+      endpoint: string;
+      tools: Array<{ name: string }>;
+    };
+    assert.equal(path.endpoint, 'imap://mail.home.arpa:3143');
+    assert(path.tools.some((tool) => tool.name === 'mail_send'));
+    assert(
+      (await discovered.servers()).some(
+        (entry) =>
+          entry.service === 'imap' && entry.tools.some((tool) => tool.name === 'mail_read'),
+      ),
+    );
+
+    const args = { connectionId: listed.connectionId, pathId: path.id };
+    const result = await discovered.execute('CONNECTED_MCP_CALL', {
+      ...args,
+      tool: 'mail_list_folders',
+      input: {},
+    });
+    assert.deepEqual(called.at(-1), {
+      tool: 'mail_list_folders',
+      input: {},
+      login: {
+        username: 'alex@example.test',
+        password,
+        logins: { smtp: { username: 'alex-smtp', password: smtpPassword } },
+      },
+    });
+    assert(!JSON.stringify(result).includes(password));
+    assert(!JSON.stringify(result).includes(smtpPassword));
+    const send = { to: ['sara@example.test'], text: 'The invoice is paid.' };
+    const details = await discovered.approvalDetails('CONNECTED_MCP_CALL', {
+      ...args,
+      tool: 'mail_send',
+      input: send,
+    });
+    assert.equal(details.tool?.name, 'mail_send');
+    assert.equal(
+      'endpoint' in details.account ? details.account.endpoint : undefined,
+      'imap://mail.home.arpa:3143',
+    );
+    assert(!JSON.stringify(details).includes(password));
+    await assert.rejects(
+      discovered.execute('CONNECTED_HTTP', { ...args, method: 'GET', path: '/' }),
+      /HTTP access path/,
+    );
+    failCall = true;
+    await assert.rejects(
+      discovered.execute('CONNECTED_MCP_CALL', { ...args, tool: 'mail_list_folders', input: {} }),
+      (cause: Error) => {
+        assert.match(cause.message, /^The IMAP request failed: NO for /);
+        assert(!cause.message.includes(password));
+        return true;
+      },
+    );
+    failCall = false;
+    const calls = called.length;
+    homeAddress = '93.184.216.34';
+    await assert.rejects(
+      discovered.execute('CONNECTED_MCP_CALL', { ...args, tool: 'mail_list_folders', input: {} }),
+      /no longer resolves to your own network/,
+    );
+    assert.equal(called.length, calls);
   },
 );

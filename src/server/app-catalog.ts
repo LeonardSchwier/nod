@@ -7,6 +7,8 @@ import {
   appDefinitionSchema,
   appContractSchema,
   appExtensionSchema,
+  appServerProtocols,
+  isServerProtocol,
   type AppContract,
   type AppDefinition,
   type AppOAuthMetadata,
@@ -45,6 +47,11 @@ export type BundledApp = AppMetadata &
         oauth?: AppOAuthMetadata;
         clientIdRequired?: boolean;
         contract: Extract<AppContract, { type: 'http' }>;
+      }
+    | {
+        kind: (typeof appServerProtocols)[number];
+        auth: 'password';
+        contract: Extract<AppContract, { type: (typeof appServerProtocols)[number] }>;
       }
     | {
         kind: 'cli';
@@ -177,6 +184,15 @@ export function loadAppCatalog(directory = fileURLToPath(new URL('../apps/', imp
     if (fixture.type !== connection.type)
       throw new Error(`App ${entry.name}: the read fixture must use the app connection type.`);
     const setup = (() => {
+      if (isServerApp(connection) && fixture.type === connection.type) {
+        if (existsSync(resolve(base, 'mcp.json')))
+          throw new Error(`App ${entry.name}: only MCP apps can include mcp.json.`);
+        return {
+          kind: connection.type,
+          auth: 'password' as const,
+          contract: fixture as Extract<AppContract, { type: typeof connection.type }>,
+        };
+      }
       if (connection.type === 'cli' && fixture.type === 'cli') {
         if (existsSync(resolve(base, 'mcp.json')))
           throw new Error(`App ${entry.name}: only MCP apps can include mcp.json.`);
@@ -314,7 +330,7 @@ export function loadAppCatalog(directory = fileURLToPath(new URL('../apps/', imp
       ...(icon ? { icon } : {}),
       ...(skills ? { skills } : {}),
     };
-    if (!definition.instancePath) {
+    if (!definition.instancePath && !isServerApp(definition)) {
       const access = appAccessSchema.safeParse(appAccessPath(definition));
       if (!access.success)
         throw new Error(`App ${entry.name}: invalid connection: ${access.error.message}`);
@@ -324,9 +340,20 @@ export function loadAppCatalog(directory = fileURLToPath(new URL('../apps/', imp
   return result;
 }
 
+export function isServerApp<T extends { kind: string } | { type: string }>(
+  app: T,
+): app is Extract<
+  T,
+  { kind: (typeof appServerProtocols)[number] } | { type: (typeof appServerProtocols)[number] }
+> {
+  return isServerProtocol('kind' in app ? app.kind : app.type);
+}
+
 export const bundledApps = loadAppCatalog();
 
 export function appAccessPath(app: BundledApp) {
+  if (isServerApp(app))
+    throw new Error(`App ${app.slug}: enter the server details before connecting.`);
   if (app.kind === 'cli')
     return {
       kind: 'cli' as const,

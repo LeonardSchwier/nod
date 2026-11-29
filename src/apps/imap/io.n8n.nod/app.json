@@ -1,0 +1,29 @@
+{
+  "$schema": "https://nod.n8n.io/docs/schemas/apps/v1/app.schema.json",
+  "displayName": "Email (IMAP/SMTP)",
+  "icon": "./io.n8n.nod/icon.svg",
+  "categories": ["Email"],
+  "connection": {
+    "type": "imap",
+    "authentication": ["password"],
+    "hints": {
+      "imap": "Your provider's IMAP server, such as imap.example.com. Nod uses port 993 with TLS unless you enter another.",
+      "smtp": "Your provider's SMTP server, such as smtp.example.com. Nod uses port 587 with STARTTLS unless you enter another.",
+      "username": "Usually your full email address. Nod uses it for both servers unless you set a different SMTP login.",
+      "password": "Use an app password if your provider offers one."
+    }
+  },
+  "prompts": [
+    "Find unread emails from Brightline Studio this week.",
+    "Reply to Sara's last email and say the invoice is paid."
+  ],
+  "requirements": [
+    "A mailbox with IMAP and SMTP access, and its username and password or app password."
+  ],
+  "limitations": [
+    "Nod reads message text and attachment names, not attachment contents.",
+    "Sent mail is plain text.",
+    "Nod checks the mailbox when a task needs it; it does not watch for new mail.",
+    "Connections without TLS work only for servers on your own network."
+  ]
+}

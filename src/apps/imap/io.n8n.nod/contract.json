@@ -1,0 +1,36 @@
+{
+  "$schema": "https://nod.n8n.io/docs/schemas/apps/v1/contract.schema.json",
+  "source": "https://www.rfc-editor.org/rfc/rfc9051#name-list-command",
+  "type": "imap",
+  "tool": {
+    "name": "mail_list_folders",
+    "description": "List the mail folders with their message and unread counts.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {},
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true
+    }
+  },
+  "input": {},
+  "output": {
+    "folders": [
+      {
+        "path": "INBOX",
+        "name": "INBOX",
+        "specialUse": "\\Inbox",
+        "messages": 12,
+        "unread": 3
+      },
+      {
+        "path": "Sent",
+        "name": "Sent",
+        "specialUse": "\\Sent",
+        "messages": 40,
+        "unread": 0
+      }
+    ]
+  }
+}

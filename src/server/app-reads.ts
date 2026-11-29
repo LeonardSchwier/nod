@@ -1,3 +1,4 @@
+import { isServerProtocol } from '../shared/app-definitions.ts';
 import { createHash } from 'node:crypto';
 import type { PoolClient } from 'pg';
 import { Compile } from 'typebox/compile';
@@ -56,7 +57,7 @@ export function appTools(raw: unknown, connectionId: string): AppTool[] {
       account.connectionId !== connectionId
         ? []
         : account.paths.flatMap((path): AppTool[] => {
-            if (path.kind === 'mcp')
+            if (path.kind === 'mcp' || isServerProtocol(path.kind))
               return (path.tools ?? []).map((tool) => ({
                 name: `${path.id}:${tool.name}`,
                 action: 'CONNECTED_MCP_CALL',

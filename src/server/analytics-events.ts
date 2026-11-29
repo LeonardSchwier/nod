@@ -1,3 +1,4 @@
+import { appServerProtocols } from '../shared/app-definitions.ts';
 import { z } from 'zod';
 import { scheduleDefaultKeys } from '../shared/morning-brief.ts';
 import { modelProviders } from '../shared/models.ts';
@@ -20,7 +21,15 @@ const serviceFailureReason = z.enum([
 ]);
 const connectionProperties = z.object({
   app: z.string().regex(/^[a-z][a-z0-9_-]{0,79}$/),
-  connection_method: z.enum(['managed_app', 'browser', 'http', 'mcp', 'cli', 'local']),
+  connection_method: z.enum([
+    'managed_app',
+    'browser',
+    'http',
+    'mcp',
+    'cli',
+    'local',
+    ...appServerProtocols,
+  ]),
 });
 const duration = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
 export const taskType = z.enum([
