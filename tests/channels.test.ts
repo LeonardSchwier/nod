@@ -6977,3 +6977,46 @@ test('unlinking Signal while a QR link is pending keeps it unlinked and removes 
   assert.equal(transport.channels[0].status, 'setup_required');
   assert.equal((await transport.pairing!('signal')).state, 'logged_out');
 });
+
+test('a late Signal link from before an unlink keeps the account linked again since', async (t) => {
+  let finish: { resolve(value: unknown): void } | undefined;
+  let links = 0;
+  const fake = fakeSignalProcess((method) => {
+    if (method === 'listAccounts') return [];
+    if (method === 'startLink')
+      return { deviceLinkUri: `sgnl://linkdevice?uuid=${links}&pub_key=key` };
+    if (method === 'finishLink') {
+      links++;
+      if (links > 1) return { number: '+15550000001', aci: 'a' };
+      return new Promise((resolve) => {
+        finish = { resolve };
+      });
+    }
+    return {};
+  });
+  const transport = createSignalTransport(
+    { SIGNAL_ENABLED: 'true', SIGNAL_MODE: 'managed' },
+    { connection: createSignalProcessConnection(() => fake.child), retryMs: () => 10 },
+  );
+  t.after(() => transport.close());
+  const deadline = Date.now() + 5000;
+  while (!finish) {
+    assert.ok(Date.now() < deadline, 'Signal fixture timed out');
+    await transport.pairing!('signal');
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  await transport.unlink!('signal');
+  while ((await transport.pairing!('signal')).accountHandle !== '+15550000001') {
+    assert.ok(Date.now() < deadline, 'The new link did not finish');
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  const answeredBefore = fake.answered();
+  finish.resolve({ number: '+15550000001', aci: 'a' });
+  while (fake.answered() === answeredBefore) await new Promise((resolve) => setTimeout(resolve, 5));
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.equal(
+    fake.calls.some((call) => call.method === 'deleteLocalAccountData'),
+    false,
+  );
+  assert.equal((await transport.pairing!('signal')).accountHandle, '+15550000001');
+});

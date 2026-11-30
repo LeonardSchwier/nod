@@ -554,7 +554,7 @@ export function createSignalTransport(
           await rpc('finishLink', { deviceLinkUri: started.deviceLinkUri, deviceName: 'Nod' }),
         );
       if (generation !== unlinks || closed) {
-        if (finished.number)
+        if (finished.number && finished.number !== account)
           await rpc('deleteLocalAccountData', {
             account: finished.number,
             ignoreRegistered: true,
