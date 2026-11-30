@@ -54,7 +54,7 @@ Moving, flagging and sending go through the same [trust check](/trust/approvals/
 2. Enter your calendar server, such as `cal.example.com` or `https://cloud.example.com/remote.php/dav`. Your provider's help pages list it. Nod finds your calendars from there.
 3. Enter your username and your password or app password, then select **Connect Calendar (CalDAV)**.
 
-Nod signs in and lists your calendars before it saves anything. Without `http://`, Nod uses HTTPS. Plain HTTP works only for a server on your own computer or network, under the same rule as mail servers. Nod sends every request, with your login, only to the address you entered: it doesn't follow a calendar link or a redirect to another server.
+Nod signs in and lists your calendars before it saves anything. Without `http://`, Nod uses HTTPS. Plain HTTP works only for a server on your own computer or network, under the same rule as mail servers. Nod sends every request, with your login, only to the server you entered: it follows calendar links and redirects within that server, and refuses any that lead to another server.
 
 Ask Nod about your calendar, such as "What's on my calendar this week?" or "Add a call with Sara Kim on Thursday at 2 pm to my Work calendar". Nod can:
 

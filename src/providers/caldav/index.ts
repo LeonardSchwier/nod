@@ -300,10 +300,15 @@ function inside(eventId: string, collection: string) {
   const base = new URL(collection);
   if (!target || target.origin !== base.origin || target.search || target.hash) return undefined;
   const directory = base.pathname.endsWith('/') ? base.pathname : `${base.pathname}/`;
+  if (!target.pathname.startsWith(directory)) return undefined;
   const rest = target.pathname.slice(directory.length);
-  return target.pathname.startsWith(directory) && rest && !rest.includes('/')
-    ? target.href
-    : undefined;
+  let name: string;
+  try {
+    name = decodeURIComponent(rest);
+  } catch {
+    return undefined;
+  }
+  return rest && !/[/\\]/.test(name) && name !== '.' && name !== '..' ? target.href : undefined;
 }
 
 export function createCaldavProvider(): ServerAccountProvider {
@@ -380,16 +385,20 @@ export function createCaldavProvider(): ServerAccountProvider {
     const needle = input.text?.toLowerCase();
     const found: Array<Record<string, unknown>> = [];
     let incomplete = false;
-    for (const item of selected) {
+    for (const [index, item] of selected.entries()) {
       const objects = await dav.fetchCalendarObjects({
         calendar: item,
         timeRange: { start: from.toISOString(), end: to.toISOString() },
       });
       const expanded = expandEvents(objects, { id: item.url, name: name(item) }, from, to);
       incomplete ||= expanded.incomplete;
-      found.push(...expanded.events.slice(0, maxCollected - found.length));
-      if (found.length >= maxCollected) {
-        incomplete ||= expanded.events.length > 0;
+      const room = maxCollected - found.length;
+      found.push(...expanded.events.slice(0, room));
+      if (
+        expanded.events.length > room ||
+        (found.length >= maxCollected && index < selected.length - 1)
+      ) {
+        incomplete = true;
         break;
       }
     }
