@@ -16906,6 +16906,8 @@ test('CalDAV stays on the entered address, keeps eventIds inside their calendar 
   for (const escaped of [
     `${origin}/alex/work/../other/secret.ics`,
     `${origin}/alex/work/%2e%2e/other/secret.ics`,
+    `${origin}/alex/work/..%2Fother%2Fsecret.ics`,
+    `${origin}/alex/work/..%5Cother%5Csecret.ics`,
     `${origin}/alex/work/nested/secret.ics`,
     `http://elsewhere.example.test/alex/work/standup.ics`,
   ])
