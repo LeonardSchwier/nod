@@ -6730,7 +6730,9 @@ function fakeSignalProcess(answer: (method: string, params: Record<string, unkno
   child: SignalProcess;
   calls: Array<{ method: string; params: Record<string, unknown> }>;
   notify(params: unknown): void;
+  answered(): number;
 } {
+  let answered = 0;
   const stdin = new PassThrough();
   const stdout = new PassThrough();
   const events = new EventEmitter();
@@ -6744,11 +6746,16 @@ function fakeSignalProcess(answer: (method: string, params: Record<string, unkno
       buffer = buffer.slice(newline + 1);
       if (method !== 'version') calls.push({ method, params });
       void Promise.resolve(answer(method, params)).then(
-        (result) => stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id, result })}\n`),
-        (error: Error) =>
+        (result) => {
+          answered++;
+          stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id, result })}\n`);
+        },
+        (error: Error) => {
+          answered++;
           stdout.write(
             `${JSON.stringify({ jsonrpc: '2.0', id, error: { code: -1, message: error.message } })}\n`,
-          ),
+          );
+        },
       );
     }
   });
@@ -6769,7 +6776,12 @@ function fakeSignalProcess(answer: (method: string, params: Record<string, unkno
     notify(params) {
       stdout.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'receive', params })}\n`);
     },
+    answered: () => answered,
   };
+}
+
+async function settled() {
+  for (let turn = 0; turn < 3; turn++) await new Promise((resolve) => setImmediate(resolve));
 }
 
 test('managed Signal links by QR code, chats in Note to Self and unlinks the device', async (t) => {
@@ -6823,8 +6835,10 @@ test('managed Signal links by QR code, chats in Note to Self and unlinks the dev
   linked = true;
   finishes[1].resolve({ number: '+15550000001', aci: 'a' });
   await until(async () => (await transport.pairing!('signal')).state === 'connected');
+  const answeredBefore = fake.answered();
   finishes[2].reject(new Error('Link request timed out, please try again.'));
-  await new Promise((resolve) => setTimeout(resolve, 20));
+  await until(() => fake.answered() > answeredBefore);
+  await settled();
   assert.equal((await transport.pairing!('signal')).state, 'connected');
   assert.equal((await transport.pairing!('signal')).accountHandle, '+15550000001');
   assert.deepEqual(
@@ -6923,4 +6937,43 @@ test('the managed Signal bridge runs only the fixed command in a Nod Signal cont
   ]);
   for (const name of ['nod-browser', 'signal', 'nod-signal;rm'])
     assert.throws(() => createSignalContainerConnection(name), /SIGNAL_CONTAINER/);
+});
+
+test('unlinking Signal while a QR link is pending keeps it unlinked and removes the late account', async (t) => {
+  let finish: { resolve(value: unknown): void } | undefined;
+  const fake = fakeSignalProcess((method) => {
+    if (method === 'listAccounts') return [];
+    if (method === 'startLink') return { deviceLinkUri: 'sgnl://linkdevice?uuid=late&pub_key=key' };
+    if (method === 'finishLink')
+      return new Promise((resolve) => {
+        finish = { resolve };
+      });
+    return {};
+  });
+  const transport = createSignalTransport(
+    { SIGNAL_ENABLED: 'true', SIGNAL_MODE: 'managed' },
+    { connection: createSignalProcessConnection(() => fake.child), retryMs: () => 10 },
+  );
+  t.after(() => transport.close());
+  const deadline = Date.now() + 5000;
+  while (!finish) {
+    assert.ok(Date.now() < deadline, 'Signal fixture timed out');
+    await transport.pairing!('signal');
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  await transport.unlink!('signal');
+  const answeredBefore = fake.answered();
+  finish.resolve({ number: '+15550000001', aci: 'a' });
+  while (fake.answered() === answeredBefore) await new Promise((resolve) => setTimeout(resolve, 5));
+  const deleted = () => fake.calls.some((call) => call.method === 'deleteLocalAccountData');
+  while (!deleted()) {
+    assert.ok(Date.now() < deadline, 'The late account was not removed');
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  assert.deepEqual(fake.calls.find((call) => call.method === 'deleteLocalAccountData')?.params, {
+    account: '+15550000001',
+    ignoreRegistered: true,
+  });
+  assert.equal(transport.channels[0].status, 'setup_required');
+  assert.equal((await transport.pairing!('signal')).state, 'logged_out');
 });

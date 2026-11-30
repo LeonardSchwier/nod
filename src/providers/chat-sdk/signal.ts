@@ -387,6 +387,7 @@ export function createSignalTransport(
   let state: ChannelLinkStatus = { state: 'connecting' };
   let pairingId = randomUUID();
   let linking: string | undefined;
+  let unlinks = 0;
   let listener: (() => void) | undefined;
   let loop: Promise<void> | undefined;
   let closed = false;
@@ -533,7 +534,8 @@ export function createSignalTransport(
   async function link() {
     if (linking === pairingId || account || !channel.available) return;
     const id = (linking = pairingId);
-    const stale = () => pairingId !== id || Boolean(account) || closed;
+    const generation = unlinks;
+    const stale = () => pairingId !== id || Boolean(account) || closed || generation !== unlinks;
     try {
       const started = z
         .object({ deviceLinkUri: z.string().startsWith('sgnl://linkdevice?').max(2048) })
@@ -551,6 +553,14 @@ export function createSignalTransport(
         .parse(
           await rpc('finishLink', { deviceLinkUri: started.deviceLinkUri, deviceName: 'Nod' }),
         );
+      if (generation !== unlinks || closed) {
+        if (finished.number)
+          await rpc('deleteLocalAccountData', {
+            account: finished.number,
+            ignoreRegistered: true,
+          }).catch(() => {});
+        return;
+      }
       if (finished.number && e164.test(finished.number)) identify(finished.number);
       else await discover();
       if (!account && pairingId === id)
@@ -648,6 +658,7 @@ export function createSignalTransport(
     },
     async unlink() {
       if (mode !== 'managed' || !connection) return;
+      unlinks++;
       if (account) {
         await rpc('unregister', {}).catch(() => {});
         await rpc('deleteLocalAccountData', { ignoreRegistered: true });
