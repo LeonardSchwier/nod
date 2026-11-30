@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { Compile } from 'typebox/compile';
 import { bundledApps, isServerApp, type BundledApp } from '../src/server/app-catalog.ts';
 import { createImapProvider } from '../src/providers/imap/index.ts';
-import type { ServerAccountProvider } from '../src/ports/server-accounts.ts';
+import type { ServerAccountProvider, ServerProtocol } from '../src/ports/server-accounts.ts';
 import { createDiscoveredTransport } from '../src/providers/discovered/remote.ts';
 import { createSkillLibrary } from '../src/providers/pi/skills.ts';
 import { coreSkills } from '../src/runtime/prompt.ts';
@@ -19,7 +19,9 @@ import { Meta } from 'typebox/schema';
 
 const schemaCheck = Compile(Meta['https://json-schema.org/draft/2020-12/schema']);
 
-const serverProviders: Record<string, ServerAccountProvider> = { imap: createImapProvider() };
+const serverProviders: Record<ServerProtocol, ServerAccountProvider> = {
+  imap: createImapProvider(),
+};
 
 export async function checkAppContract(app: BundledApp) {
   if (isServerApp(app)) return checkServerContract(app);
@@ -131,6 +133,17 @@ function checkServerContract(app: Extract<BundledApp, { auth: 'password' }>) {
   assert(provider, `${app.slug}: no server provider handles ${app.kind}.`);
   const tool = provider.tools.find((item) => item.name === app.contract.tool.name);
   assert(tool, `${app.slug}: the read tool is not offered by the ${app.kind} provider.`);
+  for (const offered of provider.tools) {
+    assert.equal(
+      Object(offered.inputSchema).type,
+      'object',
+      `${app.slug}: ${offered.name} needs an object input schema.`,
+    );
+    assert(
+      schemaCheck.Check(offered.inputSchema),
+      `${app.slug}: the ${offered.name} schema is not valid JSON Schema 2020-12.`,
+    );
+  }
   assert.equal(
     tool.annotations?.readOnlyHint,
     true,

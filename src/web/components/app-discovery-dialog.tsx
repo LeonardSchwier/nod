@@ -7,6 +7,7 @@ import { api, ApiError, errorMessage } from '../lib/api';
 import { connectionUrl } from '../lib/connection-url';
 import { appConnectionAnalytics, takeAppConnectionAnalytics } from '../lib/analytics';
 import { desktopLinksAvailable, desktopRuntimeAvailable, openConnection } from '../lib/desktop';
+import { serverLabel } from '../../shared/server-labels';
 import {
   Button,
   Dialog,
@@ -243,9 +244,33 @@ export function AppDiscoveryDialog({
   async function connectServer(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (action.current || !discovery?.server) return;
-    beginAnalytics();
     const form = event.currentTarget;
     const values = new FormData(form);
+    const servers = discovery.server.servers.map(
+      (role) => [role, String(values.get(`server:${role}`) ?? '').trim()] as const,
+    );
+    const username = String(values.get('username') ?? '').trim();
+    const password = String(values.get('password') ?? '');
+    const logins = discovery.server.servers.slice(1).map((role) => ({
+      role,
+      username: String(values.get(`login:${role}:username`) ?? '').trim(),
+      password: String(values.get(`login:${role}:password`) ?? ''),
+    }));
+    const missing = [
+      ...servers.filter(([, value]) => !value).map(([role]) => `the ${serverLabel(role)} server`),
+      ...(username ? [] : ['the username']),
+      ...(password ? [] : ['the password']),
+    ];
+    const half = logins.find((login) => Boolean(login.username) !== Boolean(login.password));
+    if (missing.length || half) {
+      setError(
+        missing.length
+          ? `Enter ${missing.join(', ')}.`
+          : `Enter both the ${serverLabel(half!.role)} username and password, or leave both empty.`,
+      );
+      return;
+    }
+    beginAnalytics();
     const controller = new AbortController();
     action.current = controller;
     setSaving(true);
@@ -254,20 +279,13 @@ export function AppDiscoveryDialog({
       await api(`/api/apps/discovery/${encodeURIComponent(id)}/server`, {
         method: 'POST',
         body: JSON.stringify({
-          servers: Object.fromEntries(
-            discovery.server.servers.map((role) => [
-              role,
-              String(values.get(`server:${role}`) ?? '').trim(),
-            ]),
-          ),
-          username: String(values.get('username') ?? '').trim(),
-          password: String(values.get('password') ?? ''),
+          servers: Object.fromEntries(servers),
+          username,
+          password,
           logins: Object.fromEntries(
-            discovery.server.servers.slice(1).flatMap((role) => {
-              const username = String(values.get(`login:${role}:username`) ?? '').trim();
-              const password = String(values.get(`login:${role}:password`) ?? '');
-              return username || password ? [[role, { username, password }]] : [];
-            }),
+            logins
+              .filter((login) => login.username)
+              .map((login) => [login.role, { username: login.username, password: login.password }]),
           ),
         }),
         signal: controller.signal,
@@ -546,7 +564,7 @@ export function AppDiscoveryDialog({
                       ? 'HTTP API'
                       : path.kind === 'cli'
                         ? 'Command-line tool'
-                        : `${path.kind.toUpperCase()} server`}
+                        : `${serverLabel(path.kind)} server`}
                 </span>
                 <strong>{path.endpoint ?? path.command}</strong>
                 {path.source && (
@@ -598,7 +616,7 @@ export function AppDiscoveryDialog({
               {discovery.server.servers.map((role) => (
                 <Field
                   key={role}
-                  label={`${role.toUpperCase()} server`}
+                  label={`${serverLabel(role)} server`}
                   hint={discovery.hints?.[role]}
                 >
                   <Input
@@ -635,8 +653,8 @@ export function AppDiscoveryDialog({
               </Field>
               {discovery.server.servers.slice(1).map((role) => (
                 <details className="app-discovery-methods" key={role}>
-                  <summary>Use a different login for the {role.toUpperCase()} server</summary>
-                  <Field label={`${role.toUpperCase()} username`}>
+                  <summary>Use a different login for the {serverLabel(role)} server</summary>
+                  <Field label={`${serverLabel(role)} username`}>
                     <Input
                       name={`login:${role}:username`}
                       maxLength={320}
@@ -645,7 +663,7 @@ export function AppDiscoveryDialog({
                       disabled={saving}
                     />
                   </Field>
-                  <Field label={`${role.toUpperCase()} password`}>
+                  <Field label={`${serverLabel(role)} password`}>
                     <Input
                       name={`login:${role}:password`}
                       type="password"

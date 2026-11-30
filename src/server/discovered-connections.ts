@@ -1,7 +1,8 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { bundledApps, appAccessPath, isServerApp, type BundledApp } from './app-catalog.ts';
-import { serverAddress, serverRoles, type ServerRole } from './server-accounts.ts';
+import { connectAddress, serverAddress, serverRoles, type ServerRole } from './server-accounts.ts';
 import type {
+  SavedServer,
   ServerAccountProvider,
   ServerAddress,
   ServerProtocol,
@@ -60,7 +61,7 @@ const proposalSchema = z.object({
 type ServerPath = {
   kind: ServerProtocol;
   auth: 'password';
-  servers: Record<string, ServerAddress>;
+  servers: Record<string, SavedServer>;
   id: string;
 };
 type AccessPath = (z.infer<typeof appAccessSchema> & { id: string; local?: boolean }) | ServerPath;
@@ -700,7 +701,14 @@ export async function createDiscoveredConnections(
       login.password,
       ...Object.values(login.logins ?? {}).map((item) => item.password),
     ];
-    const path: ServerPath = { kind: app.kind, auth: 'password', servers, id: pending.id };
+    const path: ServerPath = {
+      kind: app.kind,
+      auth: 'password',
+      servers: Object.fromEntries(
+        Object.entries(servers).map(([role, item]) => [role, { url: item.url, local: item.local }]),
+      ),
+      id: pending.id,
+    };
     track({ paths: [path] }, 'started');
     try {
       await found.verify(servers, login, AbortSignal.timeout(90_000));
@@ -721,7 +729,16 @@ export async function createDiscoveredConnections(
       [id, owner, JSON.stringify([path])],
     );
     if (!updated.rowCount) throw error('This connection request expired.', 409);
-    return save({ ...pending, paths: [path] }, login.username, JSON.stringify(login));
+    try {
+      return await save({ ...pending, paths: [path] }, login.username, JSON.stringify(login));
+    } catch (cause) {
+      await pool.query(
+        `UPDATE discovered_connection_proposals SET paths='[]'::jsonb
+         WHERE id=$1 AND owner_id=$2 AND expires_at>now() AND paths=$3::jsonb`,
+        [id, owner, JSON.stringify([path])],
+      );
+      throw cause;
+    }
   }
   function official(service: string, connectionId?: string) {
     const server = apps.get(service);
@@ -1827,30 +1844,20 @@ export async function createDiscoveredConnections(
             );
             if (call.kind !== 'mcp' || !isServerPath(call.path))
               throw error('Choose an MCP access path.');
-            for (const [role, address] of Object.entries(call.path.servers)) {
-              if (!address.local) continue;
-              const current = await serverAddress(
+            const servers: Record<string, ServerAddress> = {};
+            for (const [role, saved] of Object.entries(call.path.servers))
+              servers[role] = await connectAddress(
                 role as ServerRole,
-                address.url,
+                saved,
                 options.resolveHost,
-              ).catch(() => undefined);
-              if (!current?.local)
+              ).catch((cause: unknown) => {
                 throw Object.assign(
-                  error(
-                    `The ${role.toUpperCase()} server no longer resolves to your own network, so Nod did not connect. Connect the account again.`,
-                    409,
-                  ),
+                  error(cause instanceof Error ? cause.message : String(cause), 409),
                   { notRun: true },
                 );
-            }
+              });
             return hide(
-              await provider(call.path).call(
-                call.path.servers,
-                login,
-                call.tool,
-                call.input,
-                signal,
-              ),
+              await provider(call.path).call(servers, login, call.tool, call.input, signal),
             );
           }
           const environment =

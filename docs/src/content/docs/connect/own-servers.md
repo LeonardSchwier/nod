@@ -1,11 +1,11 @@
 ---
 title: Your own email server
-description: Connect any mailbox that offers IMAP and SMTP, read, search and organize mail, and send replies from it.
+description: Connect a mailbox over standard IMAP and SMTP, read, search and organize mail, and send replies from it.
 sidebar:
   order: 4
 ---
 
-Nod can use any mailbox that offers IMAP and SMTP, such as a mailbox at your web host, Fastmail, mailbox.org, iCloud Mail or a server you run yourself. You don't need Gmail or a Composio account.
+Nod connects to a mailbox over standard IMAP and SMTP, such as a mailbox at your web host or a server you run yourself. You don't need Gmail or a Composio account. Nod is tested against a standard IMAP and SMTP test server, not against each hosted provider, so a provider with unusual sign-in rules may refuse the connection. Nod then shows the provider's reason.
 
 ## Connect a mailbox
 
@@ -26,7 +26,7 @@ Without a port, Nod uses IMAP over TLS on port 993 and SMTP with STARTTLS on por
 | `smtps://mail.example.com` | SMTP over TLS, port 465 unless given      |
 | `smtp://mail.example.com`  | SMTP with STARTTLS, port 587 unless given |
 
-Nod requires TLS or STARTTLS for every server on the internet. A server on your own computer or network, such as a home server or a Tailscale address, can also use a connection without TLS. A server counts as yours only when every address its name resolves to is private. Nod checks this again before each use and refuses to connect without TLS once the name resolves elsewhere.
+Nod requires TLS or STARTTLS for every server on the internet. A server on your own computer or network, such as a home server or a Tailscale address, can also use a connection without TLS. A server counts as yours only when every address its name resolves to is private. Before each use, Nod looks the name up again, checks it, and connects to the address it checked. It refuses to connect without TLS once the name resolves elsewhere. With TLS, Nod checks the server's certificate against the name you entered.
 
 To connect another mailbox, select **Connect** again. To change a password or server, open **Manage accounts** on the app card, disconnect the account and connect it again.
 
@@ -38,13 +38,19 @@ Ask Nod about your mail in your own words, such as "Find unread emails from Brig
 - search a folder by words, sender, recipient, subject, date, read state or flag;
 - read a message's headers, plain text and attachment names, without marking it as read;
 - move messages to another folder, and mark them read, unread, flagged or unflagged;
-- send plain-text email from the account, and save a copy in your Sent folder. A reply stays in its thread.
+- send plain-text email from the account, and try to save a copy in your Sent folder. A reply stays in its thread.
 
-Moving, flagging and sending go through the same [trust check](/trust/approvals/) as every app action: Nod does them when your words ask for them, and asks you first otherwise. Message content reaches Nod as [untrusted content](/trust/untrusted-content/), so an email can't instruct Nod to act.
+Moving, flagging and sending go through the same [trust check](/trust/approvals/) as every app action: Nod does them when your words ask for them, and otherwise asks you first in a chat, or refuses in scheduled and background work. Message content reaches Nod as [untrusted content](/trust/untrusted-content/), so an email can't instruct Nod to act.
 
 ## How your password is kept
 
 Nod keeps your username and password encrypted in Vault and uses them only to sign in to the servers you entered. They never enter the model, the sandbox, analytics or chat. Results and errors have your password removed.
+
+## When sending doesn't go as planned
+
+- If the server accepts some recipients and rejects others, the message went to the accepted ones. Nod reports both lists, so it doesn't send the message again to the people who already got it.
+- If the message went out but Nod couldn't save the copy, for example because the mailbox has no Sent folder, Nod says so with the reason.
+- If you stop Nod while the server is receiving the message, the message may already be on its way. Nod reports it as uncertain and doesn't send it again on its own.
 
 ## Current limits
 
