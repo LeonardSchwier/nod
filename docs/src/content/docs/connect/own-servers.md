@@ -48,7 +48,7 @@ Nod keeps your username and password encrypted in Vault and uses them only to si
 
 ## When sending doesn't go as planned
 
-- If the server accepts some recipients and rejects others, the message went to the accepted ones. Nod reports both lists, so it doesn't send the message again to the people who already got it.
+- If the server accepts some recipients and rejects others, it has taken the message for delivery to the accepted ones. Nod reports both lists, so it doesn't send the message to the accepted recipients a second time.
 - If the message went out but Nod couldn't save the copy, for example because the mailbox has no Sent folder, Nod says so with the reason.
 - If you stop Nod while the server is receiving the message, the message may already be on its way. Nod reports it as uncertain and doesn't send it again on its own.
 
