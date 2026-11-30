@@ -1,6 +1,4 @@
 import { randomUUID } from 'node:crypto';
-import { request as httpRequest } from 'node:http';
-import { request as httpsRequest } from 'node:https';
 import ICAL from 'ical.js';
 import { DAVClient, type DAVCalendar, type DAVCalendarObject } from 'tsdav';
 import { z } from 'zod';
@@ -9,7 +7,7 @@ import type {
   ServerAccountProvider,
   ServerAddress,
 } from '../../ports/server-accounts.ts';
-import { safeRemoteFetch } from '../discovered/remote.ts';
+import { davFetch, inside } from '../dav/index.ts';
 
 const timeoutMs = 30_000;
 const maxRangeDays = 366;
@@ -276,41 +274,6 @@ export function expandEvents(
   return { events: found, incomplete };
 }
 
-function davFetch(address: ServerAddress): typeof fetch {
-  const base = new URL(address.url);
-  const dependencies = {
-    validate: async (value: string) => {
-      const url = new URL(value);
-      if (url.origin !== base.origin)
-        throw new Error(
-          `The CalDAV server pointed Nod to ${url.origin}, which is not the address you entered, so Nod did not follow it.`,
-        );
-      if (url.username || url.password) throw new Error('Remove the sign-in from the address.');
-      return { url, address: address.address };
-    },
-    request: httpsRequest,
-    ...(base.protocol === 'http:' && address.local ? { plain: httpRequest } : {}),
-  };
-  return (input, init) =>
-    safeRemoteFetch(input as string | URL | Request, { ...init, redirect: 'error' }, dependencies);
-}
-
-function inside(eventId: string, collection: string) {
-  const target = URL.parse(eventId);
-  const base = new URL(collection);
-  if (!target || target.origin !== base.origin || target.search || target.hash) return undefined;
-  const directory = base.pathname.endsWith('/') ? base.pathname : `${base.pathname}/`;
-  if (!target.pathname.startsWith(directory)) return undefined;
-  const rest = target.pathname.slice(directory.length);
-  let name: string;
-  try {
-    name = decodeURIComponent(rest);
-  } catch {
-    return undefined;
-  }
-  return rest && !/[/\\]/.test(name) && name !== '.' && name !== '..' ? target.href : undefined;
-}
-
 export function createCaldavProvider(): ServerAccountProvider {
   async function client(
     servers: Record<string, ServerAddress>,
@@ -327,7 +290,7 @@ export function createCaldavProvider(): ServerAccountProvider {
       authMethod: 'Basic',
       defaultAccountType: 'caldav',
       fetch: (input, init) =>
-        davFetch(address)(input, {
+        davFetch(address, 'CalDAV')(input, {
           ...init,
           signal: AbortSignal.any([
             AbortSignal.timeout(timeoutMs),

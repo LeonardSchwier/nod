@@ -76,11 +76,11 @@ Nod signs in and lists your address books before it saves anything. Addresses fo
 Ask Nod about people, such as "What's Sara Kim's phone number?" or "Add Metro Taxi to my contacts". Nod can:
 
 - list your address books;
-- find contacts by name, email, organization or phone number;
+- find contacts by name, email, organization or phone number, and read their birthday;
 - create a contact with a name, emails, phone numbers, organization, job title and notes;
-- change those fields, and delete contacts.
+- change those fields, and delete contacts. Emails and phone numbers that stay keep their labels, such as work or home.
 
-Creating, changing and deleting contacts go through the [trust check](/trust/approvals/). As with events, Nod refuses to change or delete a contact that changed on the server since it read it. Fields Nod doesn't manage, such as addresses and photos, stay as they are.
+Creating, changing and deleting contacts go through the [trust check](/trust/approvals/). As with events, Nod changes or deletes a contact only with the version tag it read, and refuses if the contact changed on the server since. Fields Nod doesn't manage, such as addresses and photos, stay as they are.
 
 ## How your password is kept
 
@@ -93,7 +93,8 @@ Nod keeps your username and password encrypted in Vault and uses them only to si
 - Nod checks the mailbox when a task needs it. It doesn't watch for new mail or send notifications about it.
 - Nod uses the IMAP username, or else the SMTP username, as the sender address, so one of them must be an email address.
 - Nod creates single events. It doesn't create repeating events or send invitations, and it doesn't send reminders.
-- A contact search reads up to 5,000 contacts per address book.
+- A contact search reads up to 5,000 contacts per address book. If a book holds more, Nod says the result is incomplete.
+- Nod doesn't change birthdays.
 
 ## Related resources
 

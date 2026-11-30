@@ -29,6 +29,7 @@ const connectionProperties = z.object({
     'local',
     'imap',
     'caldav',
+    'carddav',
   ]),
 });
 const duration = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);

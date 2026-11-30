@@ -76,7 +76,7 @@ import { createDiscoveredOAuth } from '../src/providers/discovered/oauth.ts';
 import { createDiscoveredConnections } from '../src/server/discovered-connections.ts';
 import { createImapProvider, imapTools } from '../src/providers/imap/index.ts';
 import { caldavTools, createCaldavProvider, expandEvents } from '../src/providers/caldav/index.ts';
-import { readContacts } from '../src/providers/carddav/index.ts';
+import { createCarddavProvider, readContacts } from '../src/providers/carddav/index.ts';
 import { transaction } from '../src/server/transaction.ts';
 import { registerLocalAccess } from '../src/server/access.ts';
 import { createIntegrations, initializeIntegrationSchema } from '../src/server/integrations.ts';
@@ -17165,6 +17165,168 @@ test('CalDAV stays on the entered address, keeps eventIds inside their calendar 
   await assert.rejects(call('calendar_list'), /redirected the request to another address/);
 });
 
+test('CardDAV stays on the entered address, edits only the version it read and keeps vCard 3 text and labels intact', async (t) => {
+  let foreign = false;
+  const sara = [
+    'BEGIN:VCARD',
+    'VERSION:3.0',
+    'UID:sara',
+    'FN:Sara Kim',
+    'N:Kim;Sara;;;',
+    'EMAIL;TYPE=INTERNET,WORK:sara@brightline.example',
+    'TEL;TYPE=CELL:+49 30 1234567',
+    'NOTE:Prefers calls\\; met at the conference',
+    'END:VCARD',
+  ].join('\r\n');
+  const store = new Map([['/alex/contacts/sara.vcf', { etag: '"1"', data: sara }]]);
+  const writes: Array<{
+    method: string;
+    path: string;
+    headers: Record<string, unknown>;
+    body: string;
+  }> = [];
+  const xml = (value: string) =>
+    value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  const multistatus = (...responses: string[]) =>
+    `<?xml version="1.0" encoding="utf-8"?><d:multistatus xmlns:d="DAV:" xmlns:card="urn:ietf:params:xml:ns:carddav">${responses.join('')}</d:multistatus>`;
+  const entry = (href: string, props: string) =>
+    `<d:response><d:href>${href}</d:href><d:propstat><d:prop>${props}</d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>`;
+  const dav = createServer(async (request, response) => {
+    let body = '';
+    for await (const chunk of request) body += chunk;
+    const path = new URL(request.url ?? '/', 'http://dav.test').pathname;
+    const send = (status: number, content = '') => {
+      response.writeHead(status, { 'content-type': 'application/xml; charset=utf-8' });
+      response.end(content);
+    };
+    if (path.startsWith('/.well-known/')) return send(404);
+    if (request.method === 'PROPFIND') {
+      if (request.headers.depth === '1' && path === '/alex/')
+        return send(
+          207,
+          multistatus(
+            entry('/alex/', '<d:resourcetype><d:collection/></d:resourcetype>'),
+            entry(
+              foreign ? 'http://elsewhere.example.test/alex/contacts/' : '/alex/contacts/',
+              '<d:resourcetype><d:collection/><card:addressbook/></d:resourcetype><d:displayname>Contacts</d:displayname>',
+            ),
+          ),
+        );
+      return send(
+        207,
+        multistatus(
+          entry(
+            path,
+            '<d:current-user-principal><d:href>/alex/</d:href></d:current-user-principal><card:addressbook-home-set><d:href>/alex/</d:href></card:addressbook-home-set>',
+          ),
+        ),
+      );
+    }
+    if (request.method === 'REPORT') {
+      const asked = [...body.matchAll(/<(?:\w+:)?href>([^<]+)</g)].map((match) => match[1]);
+      return send(
+        207,
+        multistatus(
+          ...(asked.length ? asked : [...store.keys()]).flatMap((href) => {
+            const item = store.get(new URL(href, 'http://dav.test').pathname);
+            return item
+              ? [
+                  entry(
+                    href,
+                    `${item.etag ? `<d:getetag>${item.etag}</d:getetag>` : ''}<card:address-data>${xml(item.data)}</card:address-data>`,
+                  ),
+                ]
+              : [];
+          }),
+        ),
+      );
+    }
+    if (request.method === 'PUT' || request.method === 'DELETE') {
+      writes.push({ method: request.method, path, headers: request.headers, body });
+      const item = store.get(path);
+      if (request.headers['if-match'] && item?.etag !== request.headers['if-match'])
+        return send(412);
+      if (request.method === 'DELETE') store.delete(path);
+      else store.set(path, { etag: '"2"', data: body });
+      return send(201);
+    }
+    send(405);
+  });
+  await new Promise<void>((resolve) => dav.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise<void>((resolve) => dav.close(() => resolve())));
+  const port = (dav.address() as import('node:net').AddressInfo).port;
+  const origin = `http://dav.home.arpa:${port}`;
+  const servers = { carddav: { url: `${origin}/`, local: true, address: '127.0.0.1' } };
+  const login = { username: 'alex', password: 'synthetic-dav-password' };
+  const provider = createCarddavProvider();
+  const call = (tool: string, input: Record<string, unknown> = {}) =>
+    provider.call(servers, login, tool, input);
+
+  const read = (await call('contacts_search')) as {
+    contacts: Array<{ contactId: string; etag: string; notes: string }>;
+  };
+  assert.deepEqual(
+    read.contacts.map(({ contactId, etag, notes }) => ({ contactId, etag, notes })),
+    [
+      {
+        contactId: `${origin}/alex/contacts/sara.vcf`,
+        etag: '"1"',
+        notes: 'Prefers calls; met at the conference',
+      },
+    ],
+  );
+  const contactId = read.contacts[0].contactId;
+  for (const escaped of [
+    `${origin}/alex/contacts/../other/secret.vcf`,
+    `${origin}/alex/contacts/%2e%2e/other/secret.vcf`,
+    `${origin}/alex/contacts/..%2Fother%2Fsecret.vcf`,
+    'http://elsewhere.example.test/alex/contacts/sara.vcf',
+  ])
+    await assert.rejects(
+      call('contacts_delete', { contactId: escaped, etag: '"1"' }),
+      /not in one of the account’s address books/,
+    );
+  await assert.rejects(call('contacts_delete', { contactId }), /etag/);
+  await assert.rejects(
+    call('contacts_update', { contactId, etag: '"1"' }),
+    /Give at least one of name, emails, phones, organization, title or notes/,
+  );
+  await assert.rejects(
+    call('contacts_update', { contactId, etag: '"0"', title: 'Stale' }),
+    /changed since it was read/,
+  );
+  assert.equal(writes.length, 0);
+
+  await call('contacts_update', {
+    contactId,
+    etag: '"1"',
+    emails: ['sara@brightline.example', 'sara.kim@home.example'],
+    title: 'Head; Production',
+    notes: 'Call first; then email',
+  });
+  assert.equal(writes.length, 1);
+  assert.equal(writes[0].headers['if-match'], '"1"');
+  assert.match(writes[0].body, /EMAIL;TYPE=INTERNET,WORK:sara@brightline\.example/);
+  assert.match(writes[0].body, /EMAIL;TYPE=INTERNET:sara\.kim@home\.example/);
+  assert.match(writes[0].body, /TITLE:Head\\; Production/);
+  assert.match(writes[0].body, /NOTE:Call first\\; then email/);
+  assert.match(writes[0].body, /TEL;TYPE=CELL:\+49 30 1234567/);
+
+  await call('contacts_create', { book: 'Contacts', name: 'Metro Taxi', notes: 'Night; airport' });
+  assert.equal(writes[1].headers['if-none-match'], '*');
+  assert.match(writes[1].body, /NOTE:Night\\; airport/);
+
+  store.set('/alex/contacts/sara.vcf', { etag: '', data: sara });
+  await assert.rejects(
+    call('contacts_update', { contactId, etag: '"2"', title: 'No version' }),
+    /did not return the contact’s ETag/,
+  );
+  assert.equal(writes.length, 2);
+
+  foreign = true;
+  await assert.rejects(call('contacts_list_books'), /not the address you entered/);
+});
+
 test('CardDAV contacts read vCard 3 and 4 values, including escaped semicolons, and skip broken cards', () => {
   const contacts = readContacts(
     [
@@ -17181,7 +17343,7 @@ test('CardDAV contacts read vCard 3 and 4 values, including escaped semicolons, 
           'TEL;TYPE=CELL:+49 30 1234567',
           'ORG:Brightline Studio;Production',
           'TITLE:Producer',
-          'NOTE:Prefers calls\; met at\\, the conference',
+          'NOTE:Prefers calls\\; met at\\, the conference',
           'BDAY:1990-04-12',
           'END:VCARD',
         ].join('\r\n'),

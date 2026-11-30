@@ -7,6 +7,7 @@ import type {
   ServerAccountProvider,
   ServerAddress,
 } from '../../ports/server-accounts.ts';
+import { davFetch, inside } from '../dav/index.ts';
 
 const timeoutMs = 30_000;
 const maxContacts = 5000;
@@ -44,7 +45,7 @@ const inputs = {
   contacts_update: z
     .object({
       contactId: z.string().min(1).max(4096),
-      etag: z.string().min(1).max(500).optional(),
+      etag: z.string().min(1).max(500),
       name: fields.name.optional(),
       emails: fields.emails.optional(),
       phones: fields.phones.optional(),
@@ -52,11 +53,18 @@ const inputs = {
       title: fields.title.optional(),
       notes: fields.notes.optional(),
     })
-    .strict(),
+    .strict()
+    .refine(
+      (value) =>
+        [value.name, value.emails, value.phones, value.organization, value.title, value.notes].some(
+          (field) => field !== undefined,
+        ),
+      { message: 'Give at least one of name, emails, phones, organization, title or notes.' },
+    ),
   contacts_delete: z
     .object({
       contactId: z.string().min(1).max(4096),
-      etag: z.string().min(1).max(500).optional(),
+      etag: z.string().min(1).max(500),
     })
     .strict(),
 };
@@ -85,7 +93,7 @@ export const carddavTools = [
   {
     name: 'contacts_search',
     description:
-      'Find contacts whose name, email, organization or phone number contains the query. Without a query, lists contacts by name.',
+      'Find contacts whose name, email, organization or phone number contains the query. Without a query, lists contacts by name. If the result says incomplete, the address book has more contacts than Nod reads at once.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -110,22 +118,22 @@ export const carddavTools = [
   {
     name: 'contacts_update',
     description:
-      'Change a contact by its contactId from contacts_search. Given emails or phones replace the existing ones. Pass its etag too, so the change is refused if the contact changed since.',
+      'Change a contact by its contactId and etag from contacts_search. The change is refused if the contact changed since it was read. Given emails or phones replace the list; entries that stay keep their labels, such as work or home.',
     inputSchema: {
       type: 'object',
       properties: { contactId: { type: 'string' }, etag: { type: 'string' }, ...editable },
-      required: ['contactId'],
+      required: ['contactId', 'etag'],
       additionalProperties: false,
     },
   },
   {
     name: 'contacts_delete',
     description:
-      'Delete a contact by its contactId from contacts_search. Pass its etag too, so the deletion is refused if the contact changed since.',
+      'Delete a contact by its contactId and etag from contacts_search. The deletion is refused if the contact changed since it was read.',
     inputSchema: {
       type: 'object',
       properties: { contactId: { type: 'string' }, etag: { type: 'string' } },
-      required: ['contactId'],
+      required: ['contactId', 'etag'],
       additionalProperties: false,
     },
   },
@@ -223,17 +231,44 @@ export function readContacts(
   return found;
 }
 
-function escape(value: string, compound = false) {
-  return value
-    .replace(/\\/g, '\\\\')
-    .replace(/\r?\n/g, '\\n')
-    .replace(compound ? /[,;]/g : /,/g, '\\$&');
+function escape(value: string) {
+  return value.replace(/\\/g, '\\\\').replace(/\r?\n/g, '\\n').replace(/[,;]/g, '\\$&');
 }
 
 function nameParts(full: string) {
   const parts = full.trim().split(/\s+/);
   const family = parts.length > 1 ? parts.pop()! : '';
-  return `${escape(family, true)};${escape(parts.join(' '), true)};;;`;
+  return `${escape(family)};${escape(parts.join(' '))};;;`;
+}
+
+const written = new Set(['fn', 'note', 'title', 'org']);
+
+function semicolons(line: string) {
+  let quoted = false;
+  let at = 0;
+  for (; at < line.length; at++) {
+    if (line[at] === '"') quoted = !quoted;
+    else if (line[at] === ':' && !quoted) break;
+  }
+  let value = '';
+  for (let index = at + 1; index < line.length; index++) {
+    if (line[index] === '\\') value += line.slice(index, ++index + 1);
+    else value += line[index] === ';' ? '\\;' : line[index];
+  }
+  return `${line.slice(0, at + 1)}${value}`;
+}
+
+function serialize(root: ICAL.Component) {
+  if (root.getFirstPropertyValue('version') !== '3.0') return root.toString();
+  return [
+    'BEGIN:VCARD',
+    ...root.getAllProperties().map((property) => {
+      const line = property.toICALString();
+      return ICAL.helpers.foldline(written.has(property.name) ? semicolons(line) : line);
+    }),
+    'END:VCARD',
+    '',
+  ].join('\r\n');
 }
 
 function newCard(uid: string, input: z.infer<typeof inputs.contacts_create>) {
@@ -246,7 +281,7 @@ function newCard(uid: string, input: z.infer<typeof inputs.contacts_create>) {
     `N:${nameParts(input.name)}`,
     ...(input.emails ?? []).map((value) => `EMAIL;TYPE=INTERNET:${escape(value)}`),
     ...(input.phones ?? []).map((value) => `TEL:${escape(value)}`),
-    ...(input.organization ? [`ORG:${escape(input.organization, true)}`] : []),
+    ...(input.organization ? [`ORG:${escape(input.organization)}`] : []),
     ...(input.title ? [`TITLE:${escape(input.title)}`] : []),
     ...(input.notes ? [`NOTE:${escape(input.notes)}`] : []),
     `REV:${new Date().toISOString().replace(/\.\d+Z$/, 'Z')}`,
@@ -261,10 +296,27 @@ function edit(root: ICAL.Component, input: z.infer<typeof inputs.contacts_update
     if (property.type === 'text' && typeof value === 'string' && value.includes('\\;'))
       property.setValue(value.replace(/\\;/g, ';'));
   }
+  const same = (property: string, value: string) =>
+    property === 'email'
+      ? value.replace(/^mailto:/i, '').toLowerCase()
+      : property === 'tel'
+        ? value.replace(/^tel:/i, '').replace(/[^\d+]/g, '')
+        : value;
   const replace = (property: string, values: string[] | undefined) => {
     if (values === undefined) return;
+    const kept = new Map(
+      root
+        .getAllProperties(property)
+        .map((item) => [same(property, text(item.getFirstValue())), item] as const),
+    );
     root.removeAllProperties(property);
     for (const value of values) {
+      const existing = kept.get(same(property, value));
+      if (existing) {
+        kept.delete(same(property, value));
+        root.addProperty(existing);
+        continue;
+      }
       const item = new ICAL.Property(property, root);
       item.setValue(value);
       if (property === 'email' && root.getFirstPropertyValue('version') === '3.0')
@@ -290,7 +342,7 @@ function edit(root: ICAL.Component, input: z.infer<typeof inputs.contacts_update
   replace('rev', [new Date().toISOString().replace(/\.\d+Z$/, 'Z')]);
 }
 
-export function createCarddavProvider(request: typeof fetch = fetch): ServerAccountProvider {
+export function createCarddavProvider(): ServerAccountProvider {
   async function client(
     servers: Record<string, ServerAddress>,
     credentials: ServerAccountCredentials,
@@ -306,7 +358,7 @@ export function createCarddavProvider(request: typeof fetch = fetch): ServerAcco
       authMethod: 'Basic',
       defaultAccountType: 'carddav',
       fetch: (input, init) =>
-        request(input, {
+        davFetch(address, 'CardDAV')(input, {
           ...init,
           signal: AbortSignal.any([
             AbortSignal.timeout(timeoutMs),
@@ -335,15 +387,41 @@ export function createCarddavProvider(request: typeof fetch = fetch): ServerAcco
     return selected;
   }
 
-  async function contact(dav: DAVClient, contactId: string, etag?: string) {
+  async function contact(dav: DAVClient, contactId: string, etag: string) {
     const books = await dav.fetchAddressBooks();
-    const owner = books.find((item) => contactId.startsWith(item.url));
+    const owner = books.find((item) => inside(contactId, item.url));
     if (!owner) throw new Error('This contactId is not in one of the account’s address books.');
-    const [found] = await dav.fetchVCards({ addressBook: owner, objectUrls: [contactId] });
+    const href = inside(contactId, owner.url)!;
+    const [found] = await dav.fetchVCards({ addressBook: owner, objectUrls: [href] });
     if (!found?.data) throw new Error('No contact with this contactId.');
-    if (etag && found.etag && etag !== found.etag)
+    if (!found.etag)
+      throw new Error(
+        'The CardDAV server did not return the contact’s ETag, so Nod cannot check that it is unchanged.',
+      );
+    if (etag !== found.etag)
       throw new Error('The contact changed since it was read. Read it again before changing it.');
-    return found;
+    return { ...found, url: href, etag };
+  }
+
+  async function cards(dav: DAVClient, addressBook: DAVAddressBook) {
+    const listed = await dav.addressBookQuery({
+      url: addressBook.url,
+      props: { 'd:getetag': {} },
+      depth: '1',
+    });
+    const hrefs = listed.flatMap((item) => {
+      const href =
+        item.ok && item.href
+          ? inside(new URL(item.href, addressBook.url).href, addressBook.url)
+          : undefined;
+      return href ? [href] : [];
+    });
+    return {
+      cards: hrefs.length
+        ? await dav.fetchVCards({ addressBook, objectUrls: hrefs.slice(0, maxContacts) })
+        : [],
+      incomplete: hrefs.length > maxContacts,
+    };
   }
 
   async function call(
@@ -369,9 +447,11 @@ export function createCarddavProvider(request: typeof fetch = fetch): ServerAcco
         const books = await dav.fetchAddressBooks();
         const selected = input.book ? [pick(books, input.book)] : books;
         const found = [];
+        let incomplete = false;
         for (const item of selected) {
-          const cards = (await dav.fetchVCards({ addressBook: item })).slice(0, maxContacts);
-          found.push(...readContacts(cards, { id: item.url, name: label(item) }));
+          const listed = await cards(dav, item);
+          incomplete ||= listed.incomplete;
+          found.push(...readContacts(listed.cards, { id: item.url, name: label(item) }));
         }
         const needle = input.query?.toLowerCase();
         const digits = input.query?.replace(/\D/g, '') ?? '';
@@ -390,6 +470,7 @@ export function createCarddavProvider(request: typeof fetch = fetch): ServerAcco
           total: matching.length,
           contacts: matching.slice(0, input.limit),
           ...(matching.length > input.limit ? { truncated: true } : {}),
+          ...(incomplete ? { incomplete: true } : {}),
         };
       }
       if (name === 'contacts_create') {
@@ -412,7 +493,7 @@ export function createCarddavProvider(request: typeof fetch = fetch): ServerAcco
         const found = await contact(dav, input.contactId, input.etag);
         const root = card(found.data as string);
         edit(root, input);
-        const updated: DAVVCard = { ...found, data: root.toString() };
+        const updated: DAVVCard = { ...found, data: serialize(root) };
         const response = await dav.updateVCard({ vCard: updated });
         if (response.status === 412)
           throw new Error('The contact changed on the server. Read it again before changing it.');

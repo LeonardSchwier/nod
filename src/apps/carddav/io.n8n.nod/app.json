@@ -20,8 +20,8 @@
     "A contacts account with CardDAV access, such as Nextcloud, Fastmail, iCloud or Radicale, and its username and password or app password."
   ],
   "limitations": [
-    "Nod reads and writes names, emails, phone numbers, organization, job title and notes; other fields stay as they are.",
-    "Searching reads up to 5,000 contacts per address book.",
+    "Nod reads names, emails, phone numbers, organization, job title, birthday and notes, and writes all of them except birthday; other fields stay as they are.",
+    "Searching reads up to 5,000 contacts per address book and says when there are more.",
     "Connections without TLS work only for servers on your own network."
   ]
 }
