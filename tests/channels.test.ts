@@ -7039,8 +7039,11 @@ test('a late Signal link from before an unlink keeps the account linked again si
   }
   const answeredBefore = fake.answered();
   finish.resolve({ number: '+15550000001', aci: 'a' });
-  while (fake.answered() === answeredBefore) await new Promise((resolve) => setTimeout(resolve, 5));
-  await new Promise((resolve) => setTimeout(resolve, 50));
+  while (fake.answered() === answeredBefore) {
+    assert.ok(Date.now() < deadline, 'The late link was not answered');
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  await settled();
   assert.equal(
     fake.calls.some((call) => call.method === 'deleteLocalAccountData'),
     false,
