@@ -42,32 +42,32 @@ Ask Nod about your mail in your own words, such as "Find unread emails from Brig
 
 Moving, flagging and sending go through the same [trust check](/trust/approvals/) as every app action: Nod does them when your words ask for them, and otherwise asks you first in a chat, or refuses in scheduled and background work. Message content reaches Nod as [untrusted content](/trust/untrusted-content/), so an email can't instruct Nod to act.
 
+## When sending doesn't go as planned
+
+- If the server accepts some recipients and rejects others, it has taken the message for delivery to the accepted ones. Nod reports both lists, so it doesn't send the message to the accepted recipients a second time.
+- If the message went out but Nod couldn't save the copy, for example because the mailbox has no Sent folder, Nod says so with the reason.
+- If you stop Nod while the server is receiving the message, the message may already be on its way. Nod reports it as uncertain and doesn't send it again on its own.
+
 ## Connect a calendar
 
 1. Open **Apps**, find **Calendar (CalDAV)** and select **Connect**.
 2. Enter your calendar server, such as `cal.example.com` or `https://cloud.example.com/remote.php/dav`. Your provider's help pages list it. Nod finds your calendars from there.
 3. Enter your username and your password or app password, then select **Connect Calendar (CalDAV)**.
 
-Nod signs in and lists your calendars before it saves anything. Without `http://`, Nod uses HTTPS. Plain HTTP works only for a server on your own computer or network, under the same rule as mail servers.
+Nod signs in and lists your calendars before it saves anything. Without `http://`, Nod uses HTTPS. Plain HTTP works only for a server on your own computer or network, under the same rule as mail servers. Nod sends every request, with your login, only to the address you entered: it doesn't follow a calendar link or a redirect to another server.
 
 Ask Nod about your calendar, such as "What's on my calendar this week?" or "Add a call with Sara Kim on Thursday at 2 pm to my Work calendar". Nod can:
 
 - list your calendars;
-- list events in a range of up to a year, across all calendars or one, with repeating events shown as their single occurrences;
+- list events in a range of up to a year, across all calendars or one, with repeating events shown as their single occurrences. If a range holds more than Nod reads at once, Nod says the list is incomplete and asks for a shorter range;
 - create a single event, timed or all-day;
-- change an event's title, time, place or notes, and delete events.
+- change an event's title, time, place or notes, and delete events. A new time keeps the event's time zone, so a weekly meeting stays at the same local time across daylight saving changes.
 
-Creating, changing and deleting events go through the [trust check](/trust/approvals/). Nod refuses to change or delete an event that changed on the server since it read it, so it doesn't overwrite an edit you made elsewhere. Changing or deleting a repeating event affects the whole series.
+Creating, changing and deleting events go through the [trust check](/trust/approvals/). Nod changes or deletes an event only with the version tag (ETag) it read, and the server refuses the change if the event changed since, so Nod doesn't overwrite an edit you made elsewhere. If a server doesn't report version tags, Nod doesn't change or delete its events. Changing or deleting a repeating event affects the whole series.
 
 ## How your password is kept
 
 Nod keeps your username and password encrypted in Vault and uses them only to sign in to the servers you entered. They never enter the model, the sandbox, analytics or chat. Results and errors have your password removed.
-
-## When sending doesn't go as planned
-
-- If the server accepts some recipients and rejects others, it has taken the message for delivery to the accepted ones. Nod reports both lists, so it doesn't send the message to the accepted recipients a second time.
-- If the message went out but Nod couldn't save the copy, for example because the mailbox has no Sent folder, Nod says so with the reason.
-- If you stop Nod while the server is receiving the message, the message may already be on its way. Nod reports it as uncertain and doesn't send it again on its own.
 
 ## Current limits
 

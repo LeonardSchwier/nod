@@ -16,7 +16,7 @@ Every shipped app must pass the Agent Plugins schemas and Nod's app profile.
 | [Agent Skills](https://agentskills.io/specification)                           | Optional instructions and reference files                         |
 | [Semantic Versioning](https://semver.org/)                                     | App definition versions                                           |
 
-Nod adds display fields, typed connection bindings, private setup choices, required fixtures, and approval rules. Version one includes MCP, API, CLI, and owner-supplied mail server bindings. The app card, Connect flow, and public page use one app model. A plugin for another client can use features outside this profile. Check this reference before copying a Codex or Claude plugin.
+Nod adds display fields, typed connection bindings, private setup choices, required fixtures, and approval rules. Version one includes MCP, API, CLI, and owner-supplied mail and calendar server bindings. The app card, Connect flow, and public page use one app model. A plugin for another client can use features outside this profile. Check this reference before copying a Codex or Claude plugin.
 
 The API and CLI bindings use these standards and conventions:
 
@@ -54,16 +54,16 @@ The required `io.n8n.nod/app.json` starts with `"$schema": "https://nod.n8n.io/d
 
 The [app schema](https://nod.n8n.io/docs/schemas/apps/v1/app.schema.json) and [fixture schema](https://nod.n8n.io/docs/schemas/apps/v1/contract.schema.json) are versioned JSON Schema documents. Editors can read them directly. Their source is `src/shared/app-definitions.ts`, which also supplies TypeScript types and runtime validation.
 
-| Field          | Requirement                                                             |
-| -------------- | ----------------------------------------------------------------------- |
-| `$schema`      | Required app profile v1 schema URL                                      |
-| `displayName`  | Required display name on one line, up to 80 characters                  |
-| `icon`         | Optional path under `./io.n8n.nod/`; SVG, PNG, or WebP, up to 128 KB    |
-| `categories`   | Optional array of up to 10 category names                               |
-| `prompts`      | Two to four concrete example requests                                   |
-| `requirements` | One to eight account, plan, scope, or version requirements              |
-| `limitations`  | One to eight statements of unsupported or restricted behavior           |
-| `connection`   | Required typed MCP, HTTP API, CLI, or mail server connection definition |
+| Field          | Requirement                                                                       |
+| -------------- | --------------------------------------------------------------------------------- |
+| `$schema`      | Required app profile v1 schema URL                                                |
+| `displayName`  | Required display name on one line, up to 80 characters                            |
+| `icon`         | Optional path under `./io.n8n.nod/`; SVG, PNG, or WebP, up to 128 KB              |
+| `categories`   | Optional array of up to 10 category names                                         |
+| `prompts`      | Two to four concrete example requests                                             |
+| `requirements` | One to eight account, plan, scope, or version requirements                        |
+| `limitations`  | One to eight statements of unsupported or restricted behavior                     |
+| `connection`   | Required typed MCP, HTTP API, CLI, mail, or calendar server connection definition |
 
 Unknown fields and unsupported connection combinations fail validation. Other client extension namespaces keep their own meaning. A profile version change requires an explicit migration.
 

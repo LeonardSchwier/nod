@@ -1,4 +1,6 @@
 import { randomUUID } from 'node:crypto';
+import { request as httpRequest } from 'node:http';
+import { request as httpsRequest } from 'node:https';
 import ICAL from 'ical.js';
 import { DAVClient, type DAVCalendar, type DAVCalendarObject } from 'tsdav';
 import { z } from 'zod';
@@ -7,11 +9,13 @@ import type {
   ServerAccountProvider,
   ServerAddress,
 } from '../../ports/server-accounts.ts';
+import { safeRemoteFetch } from '../discovered/remote.ts';
 
 const timeoutMs = 30_000;
 const maxRangeDays = 366;
 const maxOccurrences = 500;
 const maxIterations = 50_000;
+const maxCollected = 5000;
 const maxText = 4000;
 
 const instant = z.iso.datetime({ offset: true });
@@ -39,18 +43,25 @@ const inputs = {
   calendar_update_event: z
     .object({
       eventId: z.string().min(1).max(4096),
-      etag: z.string().min(1).max(500).optional(),
+      etag: z.string().min(1).max(500),
       summary: eventFields.summary.optional(),
       start: eventFields.start.optional(),
       end: eventFields.end.optional(),
       location: eventFields.location,
       description: eventFields.description,
     })
-    .strict(),
+    .strict()
+    .refine(
+      (value) =>
+        [value.summary, value.start, value.end, value.location, value.description].some(
+          (field) => field !== undefined,
+        ),
+      { message: 'Give at least one of summary, start, end, location or description to change.' },
+    ),
   calendar_delete_event: z
     .object({
       eventId: z.string().min(1).max(4096),
-      etag: z.string().min(1).max(500).optional(),
+      etag: z.string().min(1).max(500),
     })
     .strict(),
 };
@@ -76,7 +87,7 @@ export const caldavTools = [
   {
     name: 'calendar_events',
     description:
-      'List events between start and end, up to one year, with repeating events expanded into occurrences. Optionally limit to one calendar or to events whose title, place or notes contain text.',
+      'List events between start and end, up to one year, with repeating events expanded into occurrences. Optionally limit to one calendar or to events whose title, place or notes contain text. If the result says incomplete, ask for a shorter range or one calendar.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -112,7 +123,7 @@ export const caldavTools = [
   {
     name: 'calendar_update_event',
     description:
-      'Change the title, time, place or notes of an event by its eventId from calendar_events. Pass its etag too, so the change is refused if the event changed since. For a repeating event, this changes the whole series.',
+      'Change the title, time, place or notes of an event by its eventId and etag from calendar_events. The change is refused if the event changed since it was read. A time keeps the event’s time zone. For a repeating event, this changes the whole series.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -124,18 +135,18 @@ export const caldavTools = [
         location: { type: 'string' },
         description: { type: 'string' },
       },
-      required: ['eventId'],
+      required: ['eventId', 'etag'],
       additionalProperties: false,
     },
   },
   {
     name: 'calendar_delete_event',
     description:
-      'Delete an event by its eventId from calendar_events. Pass its etag too, so the deletion is refused if the event changed since. For a repeating event, this deletes the whole series.',
+      'Delete an event by its eventId and etag from calendar_events. The deletion is refused if the event changed since it was read. For a repeating event, this deletes the whole series.',
     inputSchema: {
       type: 'object',
       properties: { eventId: { type: 'string' }, etag: { type: 'string' } },
-      required: ['eventId'],
+      required: ['eventId', 'etag'],
       additionalProperties: false,
     },
   },
@@ -166,13 +177,16 @@ function dateOnly(value: string) {
   return /^\d{4}-\d{2}-\d{2}$/.test(value);
 }
 
-function icalTime(value: string, end = false) {
+function icalTime(value: string, end = false, zone?: ICAL.Timezone) {
   if (dateOnly(value)) {
     const time = ICAL.Time.fromDateString(value);
     if (end) time.adjust(1, 0, 0, 0);
     return time;
   }
-  return ICAL.Time.fromJSDate(new Date(value), true);
+  const time = ICAL.Time.fromJSDate(new Date(value), true);
+  return zone?.tzid && zone !== ICAL.Timezone.utcTimezone && zone !== ICAL.Timezone.localTimezone
+    ? time.convertToZone(zone)
+    : time;
 }
 
 function window(start: string, end: string) {
@@ -207,6 +221,7 @@ export function expandEvents(
 ) {
   const range = { start: ICAL.Time.fromJSDate(from, true), end: ICAL.Time.fromJSDate(to, true) };
   const found: Array<Record<string, unknown>> = [];
+  let incomplete = false;
   for (const entry of objects) {
     if (typeof entry.data !== 'string') continue;
     let root: ICAL.Component;
@@ -244,20 +259,54 @@ export function expandEvents(
     }
     const iterator = master.iterator();
     let included = 0;
-    for (let step = 0, next = iterator.next(); next && step < maxIterations; step++) {
-      if (next.compare(range.end) >= 0 || included >= maxOccurrences) break;
+    let step = 0;
+    for (let next = iterator.next(); next; next = iterator.next(), step++) {
+      if (next.compare(range.end) >= 0) break;
+      if (included >= maxOccurrences || step >= maxIterations) {
+        incomplete = true;
+        break;
+      }
       const details = master.getOccurrenceDetails(next);
       if (details.endDate.compare(range.start) > 0) {
         found.push(describe(details.item, details.startDate, details.endDate));
         included++;
       }
-      next = iterator.next();
     }
   }
-  return found;
+  return { events: found, incomplete };
 }
 
-export function createCaldavProvider(request: typeof fetch = fetch): ServerAccountProvider {
+function davFetch(address: ServerAddress): typeof fetch {
+  const base = new URL(address.url);
+  const dependencies = {
+    validate: async (value: string) => {
+      const url = new URL(value);
+      if (url.origin !== base.origin)
+        throw new Error(
+          `The CalDAV server pointed Nod to ${url.origin}, which is not the address you entered, so Nod did not follow it.`,
+        );
+      if (url.username || url.password) throw new Error('Remove the sign-in from the address.');
+      return { url, address: address.address };
+    },
+    request: httpsRequest,
+    ...(base.protocol === 'http:' && address.local ? { plain: httpRequest } : {}),
+  };
+  return (input, init) =>
+    safeRemoteFetch(input as string | URL | Request, { ...init, redirect: 'error' }, dependencies);
+}
+
+function inside(eventId: string, collection: string) {
+  const target = URL.parse(eventId);
+  const base = new URL(collection);
+  if (!target || target.origin !== base.origin || target.search || target.hash) return undefined;
+  const directory = base.pathname.endsWith('/') ? base.pathname : `${base.pathname}/`;
+  const rest = target.pathname.slice(directory.length);
+  return target.pathname.startsWith(directory) && rest && !rest.includes('/')
+    ? target.href
+    : undefined;
+}
+
+export function createCaldavProvider(): ServerAccountProvider {
   async function client(
     servers: Record<string, ServerAddress>,
     credentials: ServerAccountCredentials,
@@ -273,7 +322,7 @@ export function createCaldavProvider(request: typeof fetch = fetch): ServerAccou
       authMethod: 'Basic',
       defaultAccountType: 'caldav',
       fetch: (input, init) =>
-        request(input, {
+        davFetch(address)(input, {
           ...init,
           signal: AbortSignal.any([
             AbortSignal.timeout(timeoutMs),
@@ -308,15 +357,20 @@ export function createCaldavProvider(request: typeof fetch = fetch): ServerAccou
     return selected;
   }
 
-  async function object(dav: DAVClient, eventId: string, etag?: string) {
+  async function object(dav: DAVClient, eventId: string, etag: string) {
     const list = await calendars(dav);
-    const owner = list.find((item) => eventId.startsWith(item.url));
+    const owner = list.find((item) => inside(eventId, item.url));
     if (!owner) throw new Error('This eventId is not in one of the account’s calendars.');
-    const [found] = await dav.fetchCalendarObjects({ calendar: owner, objectUrls: [eventId] });
+    const href = inside(eventId, owner.url)!;
+    const [found] = await dav.fetchCalendarObjects({ calendar: owner, objectUrls: [href] });
     if (!found?.data) throw new Error('No event with this eventId.');
-    if (etag && found.etag && etag !== found.etag)
+    if (!found.etag)
+      throw new Error(
+        'The CalDAV server did not return the event’s ETag, so Nod cannot check that it is unchanged.',
+      );
+    if (etag !== found.etag)
       throw new Error('The event changed since it was read. Read it again before changing it.');
-    return { calendar: owner, found };
+    return { calendar: owner, found: { ...found, url: href, etag } };
   }
 
   async function events(dav: DAVClient, input: z.infer<typeof inputs.calendar_events>) {
@@ -325,12 +379,19 @@ export function createCaldavProvider(request: typeof fetch = fetch): ServerAccou
     const selected = input.calendar ? [pick(list, input.calendar)] : list;
     const needle = input.text?.toLowerCase();
     const found: Array<Record<string, unknown>> = [];
+    let incomplete = false;
     for (const item of selected) {
       const objects = await dav.fetchCalendarObjects({
         calendar: item,
         timeRange: { start: from.toISOString(), end: to.toISOString() },
       });
-      found.push(...expandEvents(objects, { id: item.url, name: name(item) }, from, to));
+      const expanded = expandEvents(objects, { id: item.url, name: name(item) }, from, to);
+      incomplete ||= expanded.incomplete;
+      found.push(...expanded.events.slice(0, maxCollected - found.length));
+      if (found.length >= maxCollected) {
+        incomplete ||= expanded.events.length > 0;
+        break;
+      }
     }
     const matching = needle
       ? found.filter((event) =>
@@ -344,6 +405,7 @@ export function createCaldavProvider(request: typeof fetch = fetch): ServerAccou
       total: matching.length,
       events: matching.slice(0, input.limit),
       ...(matching.length > input.limit ? { truncated: true } : {}),
+      ...(incomplete ? { incomplete: true } : {}),
     };
   }
 
@@ -361,18 +423,26 @@ export function createCaldavProvider(request: typeof fetch = fetch): ServerAccou
     set('description', fields.description);
     if (fields.start !== undefined || fields.end !== undefined) {
       const current = new ICAL.Event(event);
-      const start = fields.start ?? iso(current.startDate);
-      const end =
-        fields.end ??
-        iso(current.endDate.isDate ? current.endDate.clone().adjust(-1, 0, 0, 0) : current.endDate);
-      if (dateOnly(start) !== dateOnly(end))
+      const had = event.hasProperty('dtstart');
+      const zone = had ? current.startDate.zone : undefined;
+      const from =
+        fields.start !== undefined ? icalTime(fields.start, false, zone) : current.startDate;
+      let to: ICAL.Time;
+      if (fields.end !== undefined)
+        to = icalTime(fields.end, true, had ? current.endDate.zone : undefined);
+      else if (event.hasProperty('duration')) {
+        to = from.clone();
+        to.addDuration(current.duration);
+      } else to = current.endDate;
+      if (!from || !to) throw new Error('Give both a start and an end.');
+      if (from.isDate !== to.isDate)
         throw new Error('Give start and end both as dates or both as date-times.');
-      const from = icalTime(start);
-      const to = icalTime(end, true);
       if (to.compare(from) <= 0) throw new Error('The end must be after the start.');
-      event.updatePropertyWithValue('dtstart', from);
-      event.removeAllProperties('duration');
-      event.updatePropertyWithValue('dtend', to);
+      if (fields.start !== undefined) current.startDate = from;
+      if (fields.end !== undefined) {
+        event.removeAllProperties('duration');
+        current.endDate = to;
+      }
     }
     event.updatePropertyWithValue('dtstamp', ICAL.Time.now());
   }

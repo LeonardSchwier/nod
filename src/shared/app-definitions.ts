@@ -194,9 +194,14 @@ export const appConnectionSchema = z.union([
     hints: z.record(appEnvironmentNameSchema, text(200)).optional(),
   }),
   z.strictObject({
-    type: z.enum(appServerProtocols),
+    type: z.literal('imap'),
     authentication: z.tuple([z.literal('password')]),
-    hints: hints('imap', 'smtp', 'caldav', 'username', 'password'),
+    hints: hints('imap', 'smtp', 'username', 'password'),
+  }),
+  z.strictObject({
+    type: z.literal('caldav'),
+    authentication: z.tuple([z.literal('password')]),
+    hints: hints('caldav', 'username', 'password'),
   }),
 ]);
 

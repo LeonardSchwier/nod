@@ -8,6 +8,7 @@ import type {
   ServerProtocol,
 } from '../ports/server-accounts.ts';
 import { appRequestUrl, appRequestHeaders } from './app-requests.ts';
+import { serverLabel } from '../shared/server-labels.ts';
 import {
   appEnvironmentNameSchema,
   appDefinitionSchema,
@@ -350,7 +351,7 @@ export async function createDiscoveredConnections(
       accountName: row.account_name,
       triggersEnabled: false,
       supportsTriggers: false,
-      description: row.paths.map((path) => path.kind.toUpperCase()).join(' · '),
+      description: row.paths.map((path) => serverLabel(path.kind)).join(' · '),
       accessPaths: row.paths.map((path) => ({
         id: path.id,
         kind: path.kind,
