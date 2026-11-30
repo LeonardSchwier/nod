@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { getEventListeners, once } from 'node:events';
 import { createServer } from 'node:http';
+import { createServer as createTcpServer } from 'node:net';
 import {
   createHash,
   generateKeyPairSync,
@@ -73,7 +74,7 @@ import {
 import { createAgentRuntime } from '../src/runtime/index.ts';
 import { createDiscoveredOAuth } from '../src/providers/discovered/oauth.ts';
 import { createDiscoveredConnections } from '../src/server/discovered-connections.ts';
-import { imapTools } from '../src/providers/imap/index.ts';
+import { createImapProvider, imapTools } from '../src/providers/imap/index.ts';
 import { transaction } from '../src/server/transaction.ts';
 import { registerLocalAccess } from '../src/server/access.ts';
 import { createIntegrations, initializeIntegrationSchema } from '../src/server/integrations.ts';
@@ -16474,6 +16475,74 @@ test(
   },
 );
 
+test('mail sending connects to the checked address, keeps a partial delivery and calls a stopped send uncertain', async (t) => {
+  let hold = false;
+  let received: () => void = () => {};
+  const recipients: string[] = [];
+  const smtp = createTcpServer((socket) => {
+    let buffer = '';
+    let data = false;
+    socket.on('error', () => {});
+    socket.write('220 synthetic ESMTP\r\n');
+    socket.on('data', (chunk) => {
+      buffer += chunk.toString('utf8');
+      for (let end = buffer.indexOf('\r\n'); end !== -1; end = buffer.indexOf('\r\n')) {
+        const line = buffer.slice(0, end);
+        buffer = buffer.slice(end + 2);
+        if (data) {
+          if (line !== '.') continue;
+          data = false;
+          received();
+          if (!hold) socket.write('250 queued\r\n');
+          continue;
+        }
+        const verb = line.slice(0, 4).toUpperCase();
+        if (verb === 'EHLO') socket.write('250-synthetic\r\n250 AUTH PLAIN\r\n');
+        else if (verb === 'AUTH') socket.write('235 accepted\r\n');
+        else if (verb === 'RCPT') {
+          recipients.push(line);
+          socket.write(line.includes('nobody@') ? '550 no such user\r\n' : '250 ok\r\n');
+        } else if (verb === 'DATA') {
+          data = true;
+          socket.write('354 go ahead\r\n');
+        } else if (verb === 'QUIT') socket.end('221 bye\r\n');
+        else socket.write('250 ok\r\n');
+      }
+    });
+  });
+  await new Promise<void>((resolve) => smtp.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise<void>((resolve) => smtp.close(() => resolve())));
+  const port = (smtp.address() as import('node:net').AddressInfo).port;
+  const servers = {
+    imap: { url: 'imap://mail.home.arpa:1', local: true, address: '127.0.0.1' },
+    smtp: { url: `smtp://mail.home.arpa:${port}`, local: true, address: '127.0.0.1' },
+  };
+  const login = { username: 'alex@example.test', password: 'synthetic-mail-password' };
+  const provider = createImapProvider();
+  const result = (await provider.call(servers, login, 'mail_send', {
+    to: ['sara@example.test', 'nobody@example.test'],
+    text: 'The invoice is paid.',
+  })) as Record<string, unknown>;
+  assert.deepEqual(result.accepted, ['sara@example.test']);
+  assert.deepEqual(result.rejected, ['nobody@example.test']);
+  assert.equal(result.savedTo, null);
+  assert.match(String(result.copyError), /IMAP/);
+  assert.equal(recipients.length, 2);
+
+  hold = true;
+  const stop = new AbortController();
+  const sending = provider.call(
+    servers,
+    login,
+    'mail_send',
+    { to: ['sara@example.test'], text: 'Second note.' },
+    stop.signal,
+  );
+  await new Promise<void>((resolve) => (received = resolve));
+  stop.abort();
+  await assert.rejects(sending, /may have been sent/);
+});
+
 test(
   'IMAP mail setup checks the owner-entered servers and login, keeps the password out, and calls tools through the mail provider',
   { skip: !process.env.TEST_DATABASE_URL },
@@ -16489,7 +16558,7 @@ test(
     const verified: Array<Record<string, unknown>> = [];
     const logins: unknown[] = [];
     const smtpPassword = 'synthetic-smtp-app-password';
-    const called: Array<{ tool: string; input: unknown; login: unknown }> = [];
+    const called: Array<{ tool: string; input: unknown; login: unknown; servers: unknown }> = [];
     let refuse = false;
     let failCall = false;
     let homeAddress = '192.168.1.20';
@@ -16502,8 +16571,8 @@ test(
         logins.push(login);
         if (refuse) throw new Error(`LOGIN failed for ${login.username} with ${login.password}`);
       },
-      async call(_servers, login, tool, input) {
-        called.push({ tool, input, login });
+      async call(servers, login, tool, input) {
+        called.push({ tool, input, login, servers });
         if (failCall) throw new Error(`The IMAP request failed: NO for ${login.password}`);
         return {
           folders: [{ path: 'INBOX', name: 'INBOX' }],
@@ -16530,7 +16599,9 @@ test(
           ? [{ address: homeAddress, family: 4 }]
           : ['imap.example.com', 'smtp.example.com'].includes(host)
             ? [{ address: '93.184.216.34', family: 4 }]
-            : Promise.reject(new Error('ENOTFOUND')),
+            : host === 'flaky.example.test'
+              ? Promise.reject(Object.assign(new Error('lookup failed'), { code: 'EAI_AGAIN' }))
+              : Promise.reject(Object.assign(new Error('not found'), { code: 'ENOTFOUND' })),
     });
     discovered.registerRoutes(server);
 
@@ -16560,11 +16631,17 @@ test(
       { imap: 'ftp://imap.example.com', smtp: 'smtp.example.com' },
       { imap: 'imap.example.com/inbox', smtp: 'smtp.example.com' },
       { imap: 'unknown.example.test', smtp: 'smtp.example.com' },
+      { imap: 'imap.example.com?', smtp: 'smtp.example.com' },
+      { imap: 'imaps://imap.example.com#', smtp: 'smtp.example.com' },
+      { imap: 'imaps://:@imap.example.com', smtp: 'smtp.example.com' },
       { imap: 'imap.example.com' },
     ] as Array<Record<string, string>>) {
       const refused = await connect(servers);
       assert.equal(refused.statusCode, 400, refused.body);
     }
+    const flaky = await connect({ imap: 'flaky.example.test', smtp: 'smtp.example.com' });
+    assert.equal(flaky.statusCode, 400, flaky.body);
+    assert.match(flaky.body, /could not look up flaky\.example\.test \(EAI_AGAIN\)/);
     assert.equal(verified.length, 0);
 
     refuse = true;
@@ -16573,8 +16650,8 @@ test(
     assert.match(denied.body, /LOGIN failed/);
     assert(!denied.body.includes(password));
     assert.deepEqual(verified.at(-1), {
-      imap: { url: 'imaps://imap.example.com:993', local: false },
-      smtp: { url: 'smtp://smtp.example.com:587', local: false },
+      imap: { url: 'imaps://imap.example.com:993', local: false, address: '93.184.216.34' },
+      smtp: { url: 'smtp://smtp.example.com:587', local: false, address: '93.184.216.34' },
     });
     assert.equal((await database.pool.query('SELECT id FROM discovered_connections')).rowCount, 0);
 
@@ -16607,8 +16684,8 @@ test(
       logins: { smtp: { username: 'alex-smtp', password: smtpPassword } },
     });
     assert.deepEqual(verified.at(-1), {
-      imap: { url: 'imap://mail.home.arpa:3143', local: true },
-      smtp: { url: 'smtp://mail.home.arpa:3025', local: true },
+      imap: { url: 'imap://mail.home.arpa:3143', local: true, address: '192.168.1.20' },
+      smtp: { url: 'smtp://mail.home.arpa:3025', local: true, address: '192.168.1.20' },
     });
     const rows = JSON.stringify(
       (await database.pool.query('SELECT * FROM discovered_connections')).rows,
@@ -16645,6 +16722,10 @@ test(
         password,
         logins: { smtp: { username: 'alex-smtp', password: smtpPassword } },
       },
+      servers: {
+        imap: { url: 'imap://mail.home.arpa:3143', local: true, address: '192.168.1.20' },
+        smtp: { url: 'smtp://mail.home.arpa:3025', local: true, address: '192.168.1.20' },
+      },
     });
     assert(!JSON.stringify(result).includes(password));
     assert(!JSON.stringify(result).includes(smtpPassword));
@@ -16660,6 +16741,15 @@ test(
       'imap://mail.home.arpa:3143',
     );
     assert(!JSON.stringify(details).includes(password));
+    homeAddress = '192.168.1.21';
+    const reply = { ...send, replyTo: { folder: 'INBOX', uid: 7 } };
+    await discovered.execute('CONNECTED_MCP_CALL', { ...args, tool: 'mail_send', input: reply });
+    assert.equal(called.at(-1)?.tool, 'mail_send');
+    assert.deepEqual(called.at(-1)?.input, reply);
+    assert.deepEqual(called.at(-1)?.servers, {
+      imap: { url: 'imap://mail.home.arpa:3143', local: true, address: '192.168.1.21' },
+      smtp: { url: 'smtp://mail.home.arpa:3025', local: true, address: '192.168.1.21' },
+    });
     await assert.rejects(
       discovered.execute('CONNECTED_HTTP', { ...args, method: 'GET', path: '/' }),
       /HTTP access path/,

@@ -1,6 +1,7 @@
 import { lookup } from 'node:dns/promises';
 import { BlockList, isIP } from 'node:net';
-import type { ServerAddress } from '../ports/server-accounts.ts';
+import type { SavedServer, ServerAddress } from '../ports/server-accounts.ts';
+import { serverLabel } from '../shared/server-labels.ts';
 
 const privateRanges = new BlockList();
 for (const [network, prefix] of [
@@ -20,8 +21,20 @@ for (const [network, prefix] of [
   privateRanges.addSubnet(network, prefix, 'ipv6');
 
 const roles = {
-  imap: { secure: 'imaps', plain: 'imap', securePort: 993, plainPort: 143, scheme: 'imaps' },
-  smtp: { secure: 'smtps', plain: 'smtp', securePort: 465, plainPort: 587, scheme: 'smtp' },
+  imap: {
+    secure: 'imaps',
+    plain: 'imap',
+    securePort: 993,
+    plainPort: 143,
+    scheme: 'imaps',
+  },
+  smtp: {
+    secure: 'smtps',
+    plain: 'smtp',
+    securePort: 465,
+    plainPort: 587,
+    scheme: 'smtp',
+  },
 } as const;
 export type ServerRole = keyof typeof roles;
 export const serverRoles = Object.keys(roles) as ServerRole[];
@@ -29,29 +42,42 @@ export const serverRoles = Object.keys(roles) as ServerRole[];
 type Resolve = (host: string) => Promise<Array<{ address: string; family: number }>>;
 const resolveAll: Resolve = (host) => lookup(host, { all: true });
 
+async function resolved(host: string, label: string, resolve: Resolve) {
+  const family = isIP(host);
+  if (family) return [{ address: host, family }];
+  const addresses = await resolve(host).catch((cause: unknown) => {
+    const code = String(Object(cause).code ?? '');
+    throw new Error(
+      ['ENOTFOUND', 'ENODATA'].includes(code)
+        ? `Nod could not find ${host}. Check the ${label} server.`
+        : `Nod could not look up ${host}${code ? ` (${code})` : ''}. Check the ${label} server and your network.`,
+      { cause },
+    );
+  });
+  if (!addresses.length) throw new Error(`Nod could not find ${host}. Check the ${label} server.`);
+  return addresses;
+}
+
+const isPrivate = (entry: { address: string; family: number }) =>
+  privateRanges.check(entry.address, entry.family === 6 ? 'ipv6' : 'ipv4');
+
 export async function serverAddress(
   role: ServerRole,
   typed: string,
   resolve: Resolve = resolveAll,
 ): Promise<ServerAddress> {
   const value = typed.trim();
-  const label = role.toUpperCase();
   const rule = roles[role];
+  const label = serverLabel(role);
   const example = `Enter the ${label} server, such as mail.example.com, or start it with ${rule.secure}:// or ${rule.plain}://.`;
-  if (!value || value.length > 2048) throw new Error(example);
+  if (!value || value.length > 2048 || /[?#]/.test(value)) throw new Error(example);
   const typedScheme = /^([a-z][a-z0-9+.-]*):\/\//i.exec(value)?.[1]?.toLowerCase();
   const scheme = typedScheme ?? rule.scheme;
   if (scheme !== rule.secure && scheme !== rule.plain) throw new Error(example);
-  const url = URL.parse(typedScheme ? value : `${scheme}://${value}`);
-  if (
-    !url ||
-    !url.hostname ||
-    url.username ||
-    url.password ||
-    (url.pathname !== '' && url.pathname !== '/') ||
-    url.search ||
-    url.hash
-  )
+  const rest = typedScheme ? value.slice(typedScheme.length + 3) : value;
+  if (rest.split('/')[0].includes('@')) throw new Error(example);
+  const url = URL.parse(`${scheme}://${rest}`);
+  if (!url || !url.hostname || (url.pathname !== '' && url.pathname !== '/'))
     throw new Error(example);
   const host = url.hostname.replace(/^\[|\]$/g, '');
   const port = url.port
@@ -59,16 +85,25 @@ export async function serverAddress(
     : scheme === rule.secure
       ? rule.securePort
       : rule.plainPort;
-  const family = isIP(host);
-  const addresses = family
-    ? [{ address: host, family }]
-    : await resolve(host).catch(() => {
-        throw new Error(`Nod could not find ${host}. Check the ${label} server.`);
-      });
-  const local =
-    addresses.length > 0 &&
-    addresses.every((entry) =>
-      privateRanges.check(entry.address, entry.family === 6 ? 'ipv6' : 'ipv4'),
+  const addresses = await resolved(host, label, resolve);
+  return {
+    url: `${scheme}://${isIP(host) === 6 ? `[${host}]` : host}:${port}`,
+    local: addresses.every(isPrivate),
+    address: addresses[0].address,
+  };
+}
+
+export async function connectAddress(
+  role: ServerRole,
+  saved: SavedServer,
+  resolve: Resolve = resolveAll,
+): Promise<ServerAddress> {
+  const label = serverLabel(role);
+  const host = new URL(saved.url).hostname.replace(/^\[|\]$/g, '');
+  const addresses = await resolved(host, label, resolve);
+  if (saved.local && !addresses.every(isPrivate))
+    throw new Error(
+      `The ${label} server no longer resolves to your own network, so Nod did not connect. Connect the account again.`,
     );
-  return { url: `${scheme}://${family === 6 ? `[${host}]` : host}:${port}`, local };
+  return { url: saved.url, local: saved.local, address: addresses[0].address };
 }

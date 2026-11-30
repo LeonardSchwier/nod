@@ -241,16 +241,7 @@ export const appContractSchema = z.union([
   z.strictObject({
     ...contractBase,
     type: z.literal('mcp').default('mcp'),
-    tool: z.strictObject({
-      name: z
-        .string()
-        .min(1)
-        .max(100)
-        .regex(/^(?!replace_)/),
-      description: z.string().min(1).max(2000),
-      inputSchema: z.object({ type: z.literal('object') }).catchall(z.json()),
-      annotations: z.strictObject({ readOnlyHint: z.literal(true) }),
-    }),
+    tool: contractTool,
     input: z.record(z.string(), z.json()),
   }),
   z.strictObject({

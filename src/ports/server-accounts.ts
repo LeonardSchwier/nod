@@ -3,9 +3,13 @@ import type { DiscoveredTool } from './discovered.ts';
 
 export type ServerProtocol = (typeof appServerProtocols)[number];
 
-export interface ServerAddress {
+export interface SavedServer {
   url: string;
   local: boolean;
+}
+
+export interface ServerAddress extends SavedServer {
+  address: string;
 }
 
 export interface ServerLogin {

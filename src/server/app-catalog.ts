@@ -183,10 +183,10 @@ export function loadAppCatalog(directory = fileURLToPath(new URL('../apps/', imp
       throw new Error(`App ${entry.name}: hint ${unknownHint} names no environment field.`);
     if (fixture.type !== connection.type)
       throw new Error(`App ${entry.name}: the read fixture must use the app connection type.`);
+    if (connection.type !== 'mcp' && existsSync(resolve(base, 'mcp.json')))
+      throw new Error(`App ${entry.name}: only MCP apps can include mcp.json.`);
     const setup = (() => {
       if (isServerApp(connection) && fixture.type === connection.type) {
-        if (existsSync(resolve(base, 'mcp.json')))
-          throw new Error(`App ${entry.name}: only MCP apps can include mcp.json.`);
         return {
           kind: connection.type,
           auth: 'password' as const,
@@ -194,8 +194,6 @@ export function loadAppCatalog(directory = fileURLToPath(new URL('../apps/', imp
         };
       }
       if (connection.type === 'cli' && fixture.type === 'cli') {
-        if (existsSync(resolve(base, 'mcp.json')))
-          throw new Error(`App ${entry.name}: only MCP apps can include mcp.json.`);
         if ('url' in connection.source) publicAddress(connection.source.url, entry.name);
         return {
           kind: 'cli' as const,
@@ -207,8 +205,6 @@ export function loadAppCatalog(directory = fileURLToPath(new URL('../apps/', imp
         };
       }
       if (connection.type === 'http' && fixture.type === 'http') {
-        if (existsSync(resolve(base, 'mcp.json')))
-          throw new Error(`App ${entry.name}: only MCP apps can include mcp.json.`);
         const endpoint = publicAddress(connection.url, entry.name);
         const apiKeyHeader = 'apiKeyHeader' in connection ? connection.apiKeyHeader : undefined;
         const oauth = 'oauth' in connection ? connection.oauth : undefined;

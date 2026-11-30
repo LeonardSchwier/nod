@@ -1,5 +1,6 @@
 import { ImapFlow, type FetchMessageObject, type SearchObject } from 'imapflow';
 import { simpleParser, type AddressObject } from 'mailparser';
+import { isIP } from 'node:net';
 import { createTransport } from 'nodemailer';
 import MailComposer from 'nodemailer/lib/mail-composer/index.js';
 import { z } from 'zod';
@@ -120,7 +121,8 @@ export const imapTools = [
   },
   {
     name: 'mail_flag',
-    description: 'Mark messages as read or unread, and flagged or unflagged.',
+    description:
+      'Mark messages as read or unread, and flagged or unflagged. Set read, flagged or both.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -136,7 +138,7 @@ export const imapTools = [
   {
     name: 'mail_send',
     description:
-      'Send a plain-text email from this account and save a copy in Sent. To reply, pass replyTo with the original folder and UID so the reply stays in its thread.',
+      'Send a plain-text email from this account and try to save a copy in Sent. The result lists the accepted and rejected recipients and where the copy was saved. To reply, pass replyTo with the original folder and UID so the reply stays in its thread.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -172,8 +174,10 @@ function endpoint(address: ServerAddress, kind: 'imap' | 'smtp') {
   const secure = url.protocol === `${kind}s:`;
   if (!secure && url.protocol !== `${kind}:`)
     throw new Error(`The ${kind.toUpperCase()} address must start with ${kind}:// or ${kind}s://.`);
+  const host = url.hostname.replace(/^\[|\]$/g, '');
   return {
-    host: url.hostname.replace(/^\[|\]$/g, ''),
+    host: address.address,
+    ...(isIP(host) ? {} : { servername: host }),
     port: Number(url.port),
     secure,
     requireTls: !secure && !address.local,
@@ -209,6 +213,7 @@ async function imap<T>(
   const target = endpoint(servers.imap, 'imap');
   const client = new ImapFlow({
     host: target.host,
+    ...(target.servername ? { servername: target.servername } : {}),
     port: target.port,
     secure: target.secure,
     ...(target.requireTls ? { doSTARTTLS: true } : {}),
@@ -247,6 +252,7 @@ function smtp(servers: Record<string, ServerAddress>, credentials: ServerAccount
   const target = endpoint(servers.smtp, 'smtp');
   return createTransport({
     host: target.host,
+    ...(target.servername ? { servername: target.servername } : {}),
     port: target.port,
     secure: target.secure,
     requireTLS: target.requireTls,
@@ -302,6 +308,17 @@ async function open<T>(client: ImapFlow, path: string, readOnly: boolean, work: 
   }
 }
 
+function newest(found: number[], limit: number) {
+  const kept: number[] = [];
+  for (const uid of found) {
+    if (kept.length === limit && uid <= kept[kept.length - 1]) continue;
+    const at = kept.findIndex((item) => uid > item);
+    kept.splice(at === -1 ? kept.length : at, 0, uid);
+    if (kept.length > limit) kept.pop();
+  }
+  return kept;
+}
+
 async function sentFolder(client: ImapFlow) {
   const folders = await client.list();
   return (
@@ -348,21 +365,32 @@ export function createImapProvider(): ServerAccountProvider {
             ...(input.unread === undefined ? {} : { seen: !input.unread }),
             ...(input.flagged === undefined ? {} : { flagged: input.flagged }),
           };
-          const found =
-            (await client.search(Object.keys(query).length ? query : { all: true }, {
-              uid: true,
-            })) || [];
-          const selected = [...found].sort((a, b) => b - a).slice(0, input.limit);
-          const messages = selected.length
-            ? await client.fetchAll(
-                selected,
-                { uid: true, envelope: true, flags: true, internalDate: true, size: true },
-                { uid: true },
-              )
-            : [];
+          const fields = {
+            uid: true,
+            envelope: true,
+            flags: true,
+            internalDate: true,
+            size: true,
+          } as const;
+          let total: number;
+          let messages: FetchMessageObject[];
+          if (Object.keys(query).length) {
+            const found = (await client.search(query, { uid: true })) || [];
+            total = found.length;
+            const selected = newest(found, input.limit);
+            messages = selected.length
+              ? await client.fetchAll(selected, fields, { uid: true })
+              : [];
+          } else {
+            const exists = client.mailbox ? client.mailbox.exists : 0;
+            total = exists;
+            messages = exists
+              ? await client.fetchAll(`${Math.max(1, exists - input.limit + 1)}:*`, fields)
+              : [];
+          }
           return {
             folder: input.folder,
-            total: found.length,
+            total,
             messages: messages
               .sort((a, b) => b.uid - a.uid)
               .map((message) => summary(message, input.folder)),
@@ -499,25 +527,44 @@ export function createImapProvider(): ServerAccountProvider {
     const raw = await mail.build();
     signal?.throwIfAborted();
     const transport = smtp(servers, credentials);
+    let delivery: { accepted: string[]; rejected: string[] };
     try {
       const sent = await transport.sendMail({
         envelope: { from: from.data, to: [...input.to, ...(input.cc ?? []), ...(input.bcc ?? [])] },
         raw,
+        ...(signal ? { signal } : {}),
       });
-      if (sent.rejected?.length)
-        throw new Error(`The SMTP server rejected ${sent.rejected.length} recipient(s).`);
+      const list = (items: unknown) =>
+        (Array.isArray(items) ? items : []).map((item) =>
+          typeof item === 'string' ? item : String(Object(item).address ?? ''),
+        );
+      delivery = { accepted: list(sent.accepted), rejected: list(sent.rejected) };
     } catch (cause) {
+      if (signal?.aborted)
+        throw new Error(
+          'Nod stopped while the SMTP server was receiving the message, so it may have been sent. Check the Sent folder or ask a recipient before sending it again.',
+          { cause },
+        );
       throw new Error(`The SMTP server did not send the message: ${reason(cause)}`, { cause });
     } finally {
       transport.close();
     }
-    const saved = await imap(servers, credentials, undefined, async (client) => {
+    const copy = await imap(servers, credentials, undefined, async (client) => {
       const path = await sentFolder(client);
-      if (!path) return null;
+      if (!path) return { savedTo: null, copyError: 'The mailbox has no Sent folder.' };
       await client.append(path, raw, ['\\Seen']);
-      return path;
-    }).catch(() => null);
-    return { sent: true, messageId, savedTo: saved };
+      return { savedTo: path };
+    }).catch((cause: unknown) => ({
+      savedTo: null,
+      copyError: cause instanceof Error ? cause.message : String(cause),
+    }));
+    return {
+      sent: true,
+      messageId,
+      accepted: delivery.accepted,
+      ...(delivery.rejected.length ? { rejected: delivery.rejected } : {}),
+      ...copy,
+    };
   }
 
   return {
