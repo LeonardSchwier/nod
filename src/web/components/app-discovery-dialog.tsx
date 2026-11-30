@@ -614,11 +614,7 @@ export function AppDiscoveryDialog({
           (discovery.server ? (
             <form onSubmit={(event) => void connectServer(event)} autoComplete="off">
               {discovery.server.servers.map((role) => (
-                <Field
-                  key={role}
-                  label={serverField(role)}
-                  hint={discovery.hints?.[role]}
-                >
+                <Field key={role} label={serverField(role)} hint={discovery.hints?.[role]}>
                   <Input
                     name={`server:${role}`}
                     required
