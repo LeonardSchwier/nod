@@ -1,10 +1,18 @@
 import type { Schedule, Task } from '../../shared/contracts';
 import { routeModel, type WorkUsageResponse } from '../../shared/models';
+import type { Bot } from '../../shared/bots';
 import { useModels } from '../hooks/use-models';
 import { usePageData } from '../hooks/use-page-data';
 import { money } from '../lib/money';
 import { ModelPicker } from './models';
-import { kindNames, modelOf, scheduleTarget, taskTarget, workUsagePath } from './model-targets';
+import {
+  botTarget,
+  kindNames,
+  modelOf,
+  scheduleTarget,
+  taskTarget,
+  workUsagePath,
+} from './model-targets';
 
 export function WorkModel({ task }: { task: Task }) {
   const models = useModels();
@@ -55,6 +63,7 @@ export function ScheduleCost({ schedule }: { schedule: Schedule }) {
         {schedule.monthlyUsd !== null ? (
           <>
             <strong>≈{money(schedule.monthlyUsd)} a month</strong>
+            {schedule.runUsd !== null && ` (≈${money(schedule.runUsd)} a run)`}
             {name && ` on ${name}`}
             {recent > 0 && ` · ${money(recent)} in the last 30 days`}
           </>
@@ -87,4 +96,16 @@ export function ScheduleModel({ schedule }: { schedule: Schedule }) {
       label={current && !modelOf(data, current.selection) ? 'Model unavailable' : undefined}
     />
   );
+}
+
+export function BotModel({ bot }: { bot: Bot }) {
+  const data = useModels().data;
+  if (!data) return null;
+  return <ModelPicker manageConnections={false} target={botTarget(data, bot)} />;
+}
+
+export function NodModelName() {
+  const models = useModels();
+  const data = models.data;
+  return <>{data ? (modelOf(data, data.selection)?.name ?? 'Model unavailable') : '…'}</>;
 }

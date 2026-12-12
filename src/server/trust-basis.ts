@@ -21,7 +21,6 @@ export interface TrustWords {
   scheduledInstructions?: ReadonlyArray<
     Omit<OwnerInput, 'id' | 'replyTo'> & { id?: string | null; replyTo?: { text: string } }
   >;
-  scheduledApproval?: { id?: string; at?: string; definition: Record<string, unknown> };
   scheduledFor?: string;
   timeZone?: string;
   standingInstruction?: string;
@@ -36,7 +35,6 @@ export function trustDecision(words: TrustWords) {
   words.scheduledInstructions?.forEach(({ text, canAuthorize }, index) => {
     if (canAuthorize !== false && text) sources.set(`schedule:${index}`, text);
   });
-  if (words.scheduledApproval) sources.set('scheduleApproval', 'schedule approval');
   if (words.standingInstruction) sources.set('standing', words.standingInstruction);
   if (words.userRules) sources.set('rules', words.userRules);
   const question: DecisionQuestion = {
@@ -66,7 +64,7 @@ export function trustDecision(words: TrustWords) {
         value,
         description: value.startsWith('message:')
           ? `The applicable owner words are in userMessages[${value.slice(8)}].text.`
-          : `The applicable owner words are in ${value.startsWith('schedule:') ? `scheduledInstructions[${value.slice(9)}].text` : value === 'scheduleApproval' ? 'scheduledApproval' : value === 'standing' ? 'standingInstruction' : 'userRules'}.`,
+          : `The applicable owner words are in ${value.startsWith('schedule:') ? `scheduledInstructions[${value.slice(9)}].text` : value === 'standing' ? 'standingInstruction' : 'userRules'}.`,
       })),
     ],
   };
@@ -96,6 +94,9 @@ const ownSettings = new Set([
   'NOD_memory_forget',
   'NOD_memory_control',
   'NOD_model_select',
+  'NOD_bot_create',
+  'NOD_bot_update',
+  'NOD_bot_delete',
 ]);
 
 export type TrustBasisRejection =
@@ -148,10 +149,10 @@ export function validTrustSources(
     if (entry.id && entry.canAuthorize !== false && entry.text.trim())
       sources.push(`message:${index}`);
   });
-  words.scheduledInstructions?.forEach((entry, index) => {
-    if (entry.canAuthorize !== false && entry.text.trim()) sources.push(`schedule:${index}`);
-  });
-  if (!replaces && !settings && words.scheduledApproval?.id) sources.push('scheduleApproval');
+  if (!replaces)
+    words.scheduledInstructions?.forEach((entry, index) => {
+      if (entry.canAuthorize !== false && entry.text.trim()) sources.push(`schedule:${index}`);
+    });
   if (!replaces && !settings && words.standingInstruction) sources.push('standing');
   if (!replaces && words.userRules && rulesAllowed(name, args)) sources.push('rules');
   return sources;
@@ -184,14 +185,7 @@ export function evaluateTrustBasis(
     source?: unknown;
   };
   if (run !== true) return { basis: undefined };
-  const cited =
-    typeof source === 'string'
-      ? source
-      : because === 'read'
-        ? 'read'
-        : because === 'schedule approval'
-          ? 'scheduleApproval'
-          : undefined;
+  const cited = typeof source === 'string' ? source : because === 'read' ? 'read' : undefined;
   if (!cited) return { basis: undefined, reason: 'missing_source' };
   const name = words.action?.name ?? '';
   const args = words.action?.arguments ?? {};
@@ -205,12 +199,6 @@ export function evaluateTrustBasis(
       ? { basis: undefined, reason: 'read_disallowed' }
       : { basis: { kind: 'read' } };
   }
-  if (cited === 'scheduleApproval') {
-    if (replaces) return { basis: undefined, reason: 'replacement_requires_message' };
-    return !settings && words.scheduledApproval?.id
-      ? { basis: { kind: 'scheduleApproval', approvalId: words.scheduledApproval.id } }
-      : { basis: undefined, reason: 'source_unavailable' };
-  }
   const message = /^message:(0|[1-9]\d*)$/.exec(cited);
   if (message) {
     const entry = words.userMessages?.[Number(message[1])];
@@ -221,6 +209,7 @@ export function evaluateTrustBasis(
   }
   const scheduled = /^schedule:(0|[1-9]\d*)$/.exec(cited);
   if (scheduled) {
+    if (replaces) return { basis: undefined, reason: 'replacement_requires_message' };
     const entry = words.scheduledInstructions?.[Number(scheduled[1])];
     if (!entry) return { basis: undefined, reason: 'out_of_range' };
     return entry.canAuthorize !== false && entry.text.trim()

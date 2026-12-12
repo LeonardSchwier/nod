@@ -482,6 +482,45 @@ const pickPresentation = Type.Unsafe<Presentation>({
   [Kind]: 'NodPickPresentation',
 });
 
+const skillForms = {
+  list: Type.Object({ action: Type.Literal('list') }, { additionalProperties: false }),
+  read: Type.Object(
+    {
+      action: Type.Literal('read'),
+      name: Type.String({ minLength: 1 }),
+      file: Type.Optional(Type.String()),
+    },
+    { additionalProperties: false },
+  ),
+  save: Type.Object(
+    {
+      action: Type.Literal('save'),
+      name: Type.String({ minLength: 1, maxLength: 64 }),
+      description: Type.String({ minLength: 1 }),
+      body: Type.String({ minLength: 1 }),
+      overlayFor: Type.Optional(Type.String({ minLength: 1, maxLength: 64 })),
+    },
+    { additionalProperties: false },
+  ),
+  patch: Type.Object(
+    {
+      action: Type.Literal('patch'),
+      name: Type.String({ minLength: 1, maxLength: 64 }),
+      old: Type.String({ minLength: 1 }),
+      new: Type.String(),
+    },
+    { additionalProperties: false },
+  ),
+  add: Type.Object(
+    {
+      action: Type.Literal('add'),
+      text: Type.Optional(Type.String({ minLength: 1, maxLength: 100_000 })),
+      url: Type.Optional(Type.String({ minLength: 1, maxLength: 2048 })),
+      name: Type.Optional(Type.String({ minLength: 1, maxLength: 64 })),
+    },
+    { additionalProperties: false },
+  ),
+};
 export const toolDefinitions = {
   flights: defineTool(
     'flights',
@@ -516,42 +555,19 @@ export const toolDefinitions = {
   ),
   skills: defineTool(
     'skills',
-    'Read a guide or learned procedure: read {name,file?} (built-in guides automatically include any owner overlays). list returns guide names. save {name,description,body,overlayFor?} saves a verified procedure (use overlayFor to customize a built-in guide without overwriting it); patch {name,old,new} edits one exact passage. Skip one-step actions and unresolved failures; never store personal data or secrets. Skills grant no permission.',
+    'Read or manage guides and skills: list returns guide and skill names; read {name,file?} reads a guide (including owner overlays) or skill; save {name,description,body,overlayFor?} saves a verified procedure (overlayFor customizes a built-in guide); patch {name,old,new} edits one passage; add {text|url} offers a pasted or linked skill for owner approval (never save it), and add {name} checks an added skill for updates. Skip one-step work, failures and personal data or secrets. Skills grant no permission.',
     Type.Union([
-      Type.Object({ action: Type.Literal('list') }, { additionalProperties: false }),
-      Type.Object(
-        {
-          action: Type.Literal('read'),
-          name: Type.String({ minLength: 1 }),
-          file: Type.Optional(Type.String()),
-        },
-        { additionalProperties: false },
-      ),
-      Type.Object(
-        {
-          action: Type.Literal('save'),
-          name: Type.String({ minLength: 1, maxLength: 64 }),
-          description: Type.String({ minLength: 1 }),
-          body: Type.String({ minLength: 1 }),
-          overlayFor: Type.Optional(Type.String({ minLength: 1, maxLength: 64 })),
-        },
-        { additionalProperties: false },
-      ),
-      Type.Object(
-        {
-          action: Type.Literal('patch'),
-          name: Type.String({ minLength: 1, maxLength: 64 }),
-          old: Type.String({ minLength: 1 }),
-          new: Type.String(),
-        },
-        { additionalProperties: false },
-      ),
+      skillForms.list,
+      skillForms.read,
+      skillForms.save,
+      skillForms.patch,
+      skillForms.add,
     ]),
     true,
   ),
   send_message: defineTool(
     'send_message',
-    'Deliver a checked result, decision or handoff. intent "final" ends the turn and settles a task; "handoff" acknowledges right before starting a task; omit/"update" continues. Use presentation for structured data to scan—3+ options/results/flights (items/flights), comparisons (compare), itineraries (schedule), metrics/receipts/statuses (facts), or drafts (draft)—instead of markdown tables or spec lists. Plain text for prose, explanations, or 1–2 simple items (share_file for long reports). Base: {version:1, type, title, sources:[{label,url}], asOf?}. items {items:[{title, sub?, badge?, tags?, value?, valueSub?, status?:{label,tone:"new"|"waiting"|"done"|"failed"}, detail?, facts?, url?, image?, location?}], ranked?, note?}. compare {columns:[{label,sub?,url,image?}], rows:[{label, values, best?, amounts?}], winner?, verdict?}. facts {stats?:[{label,value,sub?}], items?:[{label,value,strong?}], status?}. schedule {items:[{day?, start, end?, title, detail?, quiet?}]}. flights {options:[{id, recommended?}]}. Other types: skills read visual-replies. Keep text to 1–3 short sentences (verdict/caveat) or "" if self-contained. No recaps. Background final text stays private.',
+    'Deliver a checked result, decision or handoff. intent "final" ends the turn and settles a task; "handoff" acknowledges right before starting a task; omit/"update" continues. Use presentation for structured data to scan—3+ options/results/flights (items/flights), comparisons (compare), itineraries (schedule), metrics/receipts/statuses (facts), or drafts (draft)—instead of markdown tables or spec lists. Plain text for prose, explanations, or 1–2 simple items (share_file for long reports). Skip presentation and use plain text when an owner length or sentence limit would be exceeded by card items plus text. Base: {version:1, type, title, sources:[{label,url}], asOf?}. items {items:[{title, sub?, badge?, tags?, value?, valueSub?, status?:{label,tone:"new"|"waiting"|"done"|"failed"}, detail?, facts?, url?, image?, location?}], ranked?, note?}. compare {columns:[{label,sub?,url,image?}], rows:[{label, values, best?, amounts?}], winner?, verdict?}. facts {stats?:[{label,value,sub?}], items?:[{label,value,strong?}], status?}. schedule {items:[{day?, start, end?, title, detail?, quiet?}]}. flights {options:[{id, recommended?}]}. Other types: skills read visual-replies. Keep text to 1–3 short sentences (verdict/caveat) or "" if self-contained. No recaps. Background final text stays private.',
     Type.Object({
       text: Type.String(),
       presentation: Type.Optional(presentation),
@@ -623,7 +639,7 @@ export const toolDefinitions = {
   ),
   browser: defineTool(
     'browser',
-    'Control the private browser for single actions. open {url}; snapshot {selector?,offset?} returns full page text and @eN refs; selector takes a current @eN ref, or CSS only for an element without one; click/fill/type/select/check/uncheck/hover {selector,text?}; press {key}; drag {selector,targetSelector} or {points,durationMs?}; upload {selector,path}; back/forward/reload; tab_list/tab_switch {tabId}; scroll {direction,selector?,amount?}; wait {text|url|load,waitMs?}; accept_dialog {text?}/dismiss_dialog; evaluate {script} runs one JavaScript expression. screenshot returns an image; share_screenshot {name?} stages an image for delivery. Coordinates x,y are fractions of a fresh screenshot. Never type secrets. download {url?|selector?,name?} saves a file; with neither it uses the open PDF or last download. Click document controls and inspect before downloading. Background files stay private until share_file. handoff {text} gives the owner control and pauses; state the needed action, then inspect after handback. Never send a /browser link. waitMs allows slow pages. On the same URL, actions return only changed lines; call snapshot for the full page (up to 40,000 characters with link addresses). Prefer browser_run when running multiple actions, loops or conditionals.',
+    'Control the private browser for single actions. Prefer a connected app or MCP account that can do the work. open {url}; snapshot {selector?,offset?} returns full page text and @eN refs; selector takes a current @eN ref, or CSS only for an element without one; click/fill/type/select/check/uncheck/hover {selector,text?}; press {key}; drag {selector,targetSelector} or {points,durationMs?}; upload {selector,path}; back/forward/reload; tab_list/tab_switch {tabId}; scroll {direction,selector?,amount?}; wait {text|url|load,waitMs?}; accept_dialog {text?}/dismiss_dialog; evaluate {script} runs one JavaScript expression. screenshot returns an image; share_screenshot {name?} stages an image for delivery. Coordinates x,y are fractions of a fresh screenshot. Never type secrets. download {url?|selector?,name?} saves a file; with neither it uses the open PDF or last download. Click document controls and inspect before downloading. Background files stay private until share_file. handoff {text} gives the owner control and pauses; state the needed action, then inspect after handback. Never send a /browser link. waitMs allows slow pages. On the same URL, actions return only changed lines; call snapshot for the full page (up to 40,000 characters with link addresses). Prefer browser_run when running multiple actions, loops or conditionals.',
     Type.Object({
       action: literals([
         'handoff',
@@ -706,7 +722,7 @@ export const toolDefinitions = {
   ),
   pay: defineTool(
     'pay',
-    'Submit the current checkout through private payment approval. Finish other checkout fields first. Pass the visible total as digits with a dot, its ISO currency, fresh field refs or CSS selectors, and the submit control. card selects the owner’s named card or last four digits. Expiry fields also accept {selector,format,locale?}, with M/MM/MMM/MMMM and YY/YYYY. The owner approves privately with the card security code. Never ask for card data in chat. Nod enters and submits once; inspect the result without submitting again. Card entry does not prove settlement. A newer owner message closes an unanswered request without entering the card; call pay again when the owner still wants to pay.',
+    'Submit the current checkout through private payment approval. Finish other checkout fields first. Pass the visible total as digits with a dot, its ISO currency, fresh field refs or CSS selectors, and the submit control. card selects the owner’s named card or last four digits. Expiry fields also accept {selector,format,locale?}, with M/MM/MMM/MMMM and YY/YYYY. The owner approves privately with the card security code. Never ask for card data in chat. Nod enters and submits once; inspect the result without submitting again. Card entry does not prove settlement. If the chosen item sells out, is declined or fails at checkout, stop and tell the owner what happened (and whether anything was charged) instead of silently switching to another item or requesting approval for a different product. If a payment frame moves to another site, stop and explain that the card form redirected and card details were not sent there. A newer owner message closes an unanswered request without entering the card; call pay again when the owner still wants to pay.',
     Type.Object({
       amount: Type.String(),
       currency: Type.String(),
@@ -829,7 +845,7 @@ export const toolDefinitions = {
   ),
   memory: defineTool(
     'memory',
-    'Owner memory, chat history, notification preferences and standing rules.\nmemory_find {query,area?} and memory_read {path} read saved facts (areas: about,preferences,people,routines,lessons). Check memory and history for earlier facts or advice; collect all relevant mentions for totals, and use the latest statement when facts change. Do not guess missing facts. memory_learn {messages?} asks the memory model to learn from owner messages, never your own text. Use it for lasting facts or explicit requests, never tasks, standing rules, guesses, secrets or outside content. It always reads the current owner message and their last 10 messages; pass IDs only for older owner messages, never a guessed ID or message text. Sensitive facts require sensitiveTopics enabled or an explicit save request. Corrections archive old notes. memory_forget {path} removes a requested note. memory_control {enabled?,clear?,quote} needs the complete current owner message; clear keeps chat history.\nhistory_search {query?,from?,to?,before?,cursor?,order?,around?} searches earlier messages. Dates are YYYY-MM-DD in owner time. Page with cursor=nextCursor, keeping the same query, dates and order (relevance or newest). complete covers search matches only. Dates and before filter message times, not event dates. around reads a result in context. Read source messages before claims about earlier work.\nnotification_preferences_get {} reads settings. notification_preferences_update partially changes notificationRule, rules, speechReply (auto,voice,always,never), timeZone (IANA or null), locale (tag or null), hourCycle (auto,h12,h23), quietHoursEnabled, quietStart/quietEnd (HH:MM), proactivePaused, or localFilesEnabled. rules holds the standing rules of the owner. When they ask to set, add or change a standing rule, save it there, never with memory_learn. When the owner asks to start or resume automatic preparation, set proactivePaused:false. When the owner asks to stop automatic preparation, set proactivePaused:true. When they ask to stop all background work, set proactivePaused:true and run task stop {}, which cancels current background tasks and scheduled runs; enabled schedules still fire later, so name them and offer to pause them. A notification rule alone does not enable it. Local file access applies to allowed files in the home folder and external drives, only in work the owner starts. The desktop app is required. Device permissions need Settings on that device.',
+    'Owner memory, chat history, notification preferences and standing rules.\nmemory_find {query,area?} and memory_read {path} read saved facts (areas: about,preferences,people,routines,lessons). A note saved in the chat of a bot carries the id of that bot as bot; memory_learn changes only notes saved in your chat, and memory_forget can also remove notes from a removed bot when the owner asks. Check memory and history for earlier facts or advice; collect all relevant mentions for totals, and use the latest statement when facts change. Do not guess missing facts. memory_learn {messages?} asks the memory model to learn from owner messages, never your own text. Use it for lasting facts or explicit requests, never tasks, standing rules, guesses, secrets or outside content. It always reads the current owner message and their last 10 messages; pass IDs only for older owner messages, never a guessed ID or message text. Sensitive facts require sensitiveTopics enabled or an explicit save request. Corrections archive old notes. memory_forget {path} removes a requested note. memory_control {enabled?,clear?,quote} needs the complete current owner message; clear keeps chat history.\nhistory_search {query?,from?,to?,before?,cursor?,order?,around?} searches earlier messages. Dates are YYYY-MM-DD in owner time. Page with cursor=nextCursor, keeping the same query, dates and order (relevance or newest). complete covers search matches only. Dates and before filter message times, not event dates. around reads a result in context. Read source messages before claims about earlier work.\nnotification_preferences_get {} reads settings. notification_preferences_update partially changes notificationRule, rules, speechReply (auto,voice,always,never), timeZone (IANA or null), locale (tag or null), hourCycle (auto,h12,h23), quietHoursEnabled, quietStart/quietEnd (HH:MM), proactivePaused, or localFilesEnabled. rules holds the standing rules of the owner. When they ask to set, add or change a standing rule, save it there, never with memory_learn. A folder or app the owner wants Nod kept out of is not a rule: add it with the files or computer tool, action keep_out, found with tool_search if needed. When the owner asks to start or resume automatic preparation, set proactivePaused:false. When the owner asks to stop automatic preparation, set proactivePaused:true. When they ask to stop all background work, set proactivePaused:true and run task stop {}, which cancels current background tasks and scheduled runs; enabled schedules still fire later, so name them and offer to pause them. A notification rule alone does not enable it. Local file access applies to allowed files in the home folder and external drives, only in work the owner starts. The desktop app is required. Device permissions need Settings on that device.',
     Type.Object({
       action: literals(memoryActions),
       args: Type.Record(Type.String(), Type.Unknown()),
@@ -838,11 +854,59 @@ export const toolDefinitions = {
   ),
   nod: defineTool(
     'nod',
-    "Nod's own docs, schedules, models, usage, chat apps, limits, prepared work and bug reports. Read current values before a change. Change only the requested fields.\ndocs_search {query} searches Nod's shipped documentation with English keywords and returns sections with source links; docs_read {id,offset?} reads one, following nextOffset. Docs describe the shipped build, not live settings.\nprepared_list {id?|query?} reads complete prepared work and sources; {} lists it. Read before acting and show its draft when asked. prepared_update {id,action,minutes?} records an owner request to snooze, handle, dismiss, or give useful/not_useful feedback.\nmodels_get {} lists models with prices per 1M tokens, the light model, and which work uses its own model. model_select {scope?,id?,connectionId,modelId,effort?} or {scope,id?,use} chooses the model for the next turn of that work: scope chat (default; when the owner talks to you), schedules, background (work you start on your own), or one schedule or task with id. use:light picks the light model of that connection for schedules or background; use:same returns the work to its default. Change a model only when the owner asks; the result has its 30-day cost effect. Model connections need private Settings sign-in.\nschedule_list {} reads current schedules; use it before saying none is active or will act on a file. schedule_create {title,prompt,timeZone,kind:once|recurring,cron?,runAt?,baselineObservation?,watch?,model?}: recurring needs a five-field cron, once a future runAt with offset; baselineObservation is {status:verified,sourceUrl,value,summary}; watch lists manage_apps connectionIds whose changes alone make a run useful; model {connectionId,modelId,effort} only when the owner asks for one. schedule_update {id,...changed fields,enabled?,watch?|null}. schedule_pause {id} disables a schedule without deleting it. After pausing a schedule that was active, Scheduled labels it Paused and it can be resumed; a completed one-time schedule retains its last-run status. schedule_record_observation {status,sourceUrl,value,summary} records a scheduled check; value is null when unavailable.\nusage_get {} reads spend and recent activity; planUsd is ChatGPT plan usage at API prices, not charged; unpriced usage has no price in Nod and is not counted. usage_get {from,to?} (YYYY-MM-DD, owner time, to defaults to from) lists what Nod did on those days: each request or run with its actions in apps, websites, local files and Nod settings, the owner words that allowed each, and sign-ins and card submissions. Answer what you did only from this list; complete false means it was cut, so narrow the days. channels_get {} reads Telegram and WhatsApp: whether each is connected, its error, and when the owner last wrote from it. Read it before saying a chat app works or doesn't. limits_update {monthlyUsd?,taskUsd?,preparationUsd?} changes requested limits; values are at least 1 USD. Only monthlyUsd and taskUsd accept null to remove the limit.\nbug_report_draft {summary} shows the owner a bug report for the Nod team with a Send report button: write what they were doing, what went wrong and any error, in their language, without secrets. bug_report_send {} sends the draft the owner replied to, or the latest unsent one, as text only, and only after they reply to send it.",
+    "Nod's own docs, schedules, models, usage, chat apps, limits, prepared work and bug reports. Read current values before a change. Change only the requested fields.\ndocs_search {query} searches Nod's shipped documentation with English keywords and returns sections with source links; docs_read {id,offset?} reads one, following nextOffset. Docs describe the shipped build, not live settings.\nprepared_list {id?|query?} reads complete prepared work and sources; {} lists it. Read before acting and show its draft when asked. prepared_update {id,action,minutes?} records an owner request to snooze, handle, dismiss, or give useful/not_useful feedback.\nmodels_get {} lists models with prices per 1M tokens, the light model, and which work uses its own model. model_select {scope?,id?,connectionId,modelId,effort?} or {scope,id?,use} chooses the model for the next turn of that work: scope chat (default; when the owner talks to you), schedules (schedules and the work you start on your own share one model), or one schedule or task with id. use:light picks the light model of that connection for schedules; use:same returns the work to its default. Change a model only when the owner asks; the result has its 30-day cost effect. Model connections need private Settings sign-in.\nschedule_list {botId?} reads current schedules; use it before saying none is active or will act on a file. schedule_create {title,prompt,timeZone,kind:once|recurring,cron?,runAt?,botId?,baselineObservation?,watch?,model?}: recurring needs a five-field cron, once a future runAt with offset; baselineObservation is {status:verified,sourceUrl,value,summary}; watch lists manage_apps connectionIds whose changes alone make a run useful; model {connectionId,modelId,effort} only when the owner asks for one. schedule_update {id,...changed fields,enabled?,watch?|null}. schedule_pause {id} disables a schedule without deleting it. After pausing a schedule that was active, Scheduled labels it Paused and it can be resumed; a completed one-time schedule retains its last-run status. schedule_record_observation {status,sourceUrl,value,summary} records a scheduled check; value is null when unavailable.\nusage_get {} reads spend and recent activity; planUsd is ChatGPT plan usage at API prices, not charged; unpriced usage has no price in Nod and is not counted. usage_get {from,to?} (YYYY-MM-DD, owner time, to defaults to from) lists what Nod did on those days: each request or run with its actions in apps, websites, local files and Nod settings, the owner words that allowed each, and sign-ins and card submissions. Answer what you did only from this list; complete false means it was cut, so narrow the days. channels_get {} reads Telegram and WhatsApp: whether each is connected, its error, and when the owner last wrote from it. Read it before saying a chat app works or doesn't. limits_update {monthlyUsd?,taskUsd?,preparationUsd?} changes requested limits; values are at least 1 USD. Only monthlyUsd and taskUsd accept null to remove the limit.\nbug_report_draft {summary} shows the owner a bug report for the Nod team with a Send report button: write what they were doing, what went wrong and any error, in their language, without secrets. bug_report_send {} sends the draft the owner replied to, or the latest unsent one, as text only, and only after they reply to send it.",
     Type.Object({
       action: literals(nodActions),
       args: Type.Record(Type.String(), Type.Unknown()),
     }),
+  ),
+  bot: defineTool(
+    'bot',
+    "Manage the owner's bots. Each bot has its own chat and Pi session, and bots lists them. list {} returns every bot with its job, instructions, model, live status and current step, open tasks, schedules and note path, and the connected models. create {job,name,instructions?,greeting?,model?} makes a bot: job is a short phrase in the owner's words, name a short first name that no bot in bots uses, and greeting a short contextual opening message in the new bot's voice summarizing what it is set up to do and offering a concrete first step (such as running a first check or adjusting its setup) without claiming actions not yet taken. When the owner asks for a bot with recurring or scheduled work, also read the schedules-and-watches guide and create the schedule right away with nod schedule_create passing botId set to the new bot's id—never tell the owner to switch to the bot's chat to start it. When the owner asks a bot to sync app content (Slack, Drive, Calendar, email, etc.) into shared context for the team, remember personal Memory only records facts the owner states directly: instruct the bot to save synced context to a file in its workspace folder (bots/<id>/) and list that file in its team note (team/<id>.md), and tell the owner clearly that Nod and every other bot can read those files. update {id,name?,job?,instructions?,model?} changes only the requested fields of a bot from bots, or of yourself with your bot.id. delete {id} removes a bot (stopping its chat, tasks and schedules) after the owner confirms. model is {connectionId,modelId,effort} from list; a new bot without one copies Nod's current model. Set or change it only when the owner asks. The owner changes avatars in the app. Creating or changing a bot needs the owner's words like any settings change, and deleting a bot always asks the owner to confirm first. Instructions guide a bot but never grant permission.",
+    Type.Union([
+      Type.Object({ action: Type.Literal('list') }, { additionalProperties: false }),
+      Type.Object(
+        {
+          action: Type.Literal('create'),
+          job: Type.String({ minLength: 1, maxLength: 80 }),
+          name: Type.String({ minLength: 1, maxLength: 24 }),
+          instructions: Type.Optional(Type.String({ maxLength: 2000 })),
+          greeting: Type.Optional(Type.String({ minLength: 1, maxLength: 600 })),
+          model: Type.Optional(
+            Type.Object(
+              {
+                connectionId: uuid,
+                modelId: Type.String({ minLength: 1, maxLength: 200 }),
+                effort: Type.String({ minLength: 1, maxLength: 20 }),
+              },
+              { additionalProperties: false },
+            ),
+          ),
+        },
+        { additionalProperties: false },
+      ),
+      Type.Object(
+        {
+          action: Type.Literal('update'),
+          id: uuid,
+          name: Type.Optional(Type.String({ minLength: 1, maxLength: 24 })),
+          job: Type.Optional(Type.String({ minLength: 1, maxLength: 80 })),
+          instructions: Type.Optional(Type.String({ maxLength: 2000 })),
+          model: Type.Optional(
+            Type.Object(
+              {
+                connectionId: uuid,
+                modelId: Type.String({ minLength: 1, maxLength: 200 }),
+                effort: Type.String({ minLength: 1, maxLength: 20 }),
+              },
+              { additionalProperties: false },
+            ),
+          ),
+        },
+        { additionalProperties: false },
+      ),
+      Type.Object({ action: Type.Literal('delete'), id: uuid }, { additionalProperties: false }),
+    ]),
   ),
   task: defineTool(
     'task',
@@ -1488,7 +1552,16 @@ export function nodTools(
       : []),
     {
       ...bind(toolDefinitions.skills, async (p) => {
-        if (p.action === 'list') return skills?.catalog ?? [];
+        if (p.action === 'list')
+          return context.learnedSkills?.length
+            ? {
+                guides: skills?.catalog ?? [],
+                learnedSkills: untrustedBlock(
+                  'learned skills',
+                  JSON.stringify(context.learnedSkills),
+                ),
+              }
+            : (skills?.catalog ?? []);
         if (p.action === 'read') {
           const guide = mcpNamespaces(context.mcpServers ?? []).find(
             ({ namespace }) => p.name === `mcp__${namespace}`,
@@ -1526,8 +1599,13 @@ export function nodTools(
             JSON.stringify(await context.manage('skill_read', { name: p.name })),
           );
         }
+        if (p.action === 'add' && turn.execution.parentRunId)
+          throw new Error(
+            "Adding a skill needs the owner's yes, and a subagent cannot ask. Return the skill text or link to the parent agent.",
+          );
         const { action, ...args } = p;
-        return context.manage(`skill_${action}`, { action, ...args });
+        const result = await context.manage(`skill_${action}`, { action, ...args });
+        return action === 'add' ? confirm(result) : result;
       }),
       companions: (args: Record<string, unknown>) =>
         args.action === 'read' && typeof args.name === 'string'
@@ -1859,6 +1937,12 @@ export function nodTools(
         return context.manage(p.action, p.args);
       }),
       eager: Boolean(context.spendingLimitReached),
+    },
+    {
+      ...bind(toolDefinitions.bot, async ({ action, ...args }) =>
+        confirm(await context.manage(`bot_${action}`, args)),
+      ),
+      eager: !context.background || Boolean(context.taskContext),
     },
     bind(toolDefinitions.task, async (p) => {
       if (!context.task) throw new Error('Tasks are unavailable.');

@@ -81,8 +81,8 @@ export function guestConfiguration({
 export DEBIAN_FRONTEND=noninteractive
 if ! command -v iptables >/dev/null; then
   apt-get install -y --no-install-recommends /opt/nod-assets/guest-packages/*.deb || {
-    apt-get -o Acquire::Retries=3 update
-    apt-get -o Acquire::Retries=3 install -y --no-install-recommends iptables
+    apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 update
+    apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install -y --no-install-recommends iptables
   }
 fi
 `,
@@ -156,4 +156,12 @@ for interface in nod-workspace nod-browser nod-signal; do
   iptables -w 10 -C INPUT -i "$interface" -j DROP 2>/dev/null || iptables -w 10 -I INPUT 1 -i "$interface" -j DROP
 done
 iptables -w 10 -C DOCKER-USER -i nod-control -m conntrack --ctstate NEW -j REJECT 2>/dev/null || iptables -w 10 -I DOCKER-USER 1 -i nod-control -m conntrack --ctstate NEW -j REJECT
+`;
+
+export const restartFailedEngine = `#!/bin/bash
+set -eu
+if systemctl is-failed --quiet nod-docker; then
+  systemctl reset-failed nod-docker
+  systemctl restart nod-docker
+fi
 `;

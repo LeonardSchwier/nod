@@ -48,10 +48,14 @@ import { createComputerHelper } from '../main/computer-helper.mjs';
 import { createReadinessNotice, createUnreadBadge, isQuietTime } from '../main/notifications.mjs';
 import { saveArtifactDownload } from '../main/downloads.mjs';
 import { createArtifactFiles } from '../main/artifact-files.mjs';
-import { createDesktopLifecycle, startupErrorDetails } from '../main/lifecycle.mjs';
+import {
+  computerNeedsReset,
+  createDesktopLifecycle,
+  startupErrorDetails,
+} from '../main/lifecycle.mjs';
 import { createMacEncryption } from '../main/mac-encryption.mjs';
-import { computerNames, waitFor } from '../runtime/index.mjs';
-import { appOpenPath } from '../main/app-links.mjs';
+import { computerNames, replaceComputer, waitFor } from '../runtime/index.mjs';
+import { appOpenPath, appWindowPath } from '../main/app-links.mjs';
 import { trustSystemCertificates } from '../main/system-certificates.mjs';
 import { createStartupFeedbackClient } from '../main/feedback-client.mjs';
 import appPages from '../../src/shared/app-pages.json' with { type: 'json' };
@@ -107,6 +111,22 @@ test('external app links can only open named screens without action data', () =>
     `nod://open${prepared}/../apps`,
   ])
     assert.equal(appOpenPath(value, appPages), null);
+});
+
+test('app windows keep their access on every in-app page and no other', () => {
+  const bot = `/bot/${randomUUID()}`;
+  for (const path of [...Object.keys(appPages), '/settings/skills', bot, '/vault/item-id'])
+    assert.equal(appWindowPath(path, appPages), true, path);
+  for (const path of [
+    '/bot/not-an-id',
+    `${bot}/extra`,
+    `/bot/${randomUUID()}x`,
+    '/bot',
+    '/api/session',
+    '/settings/unknown',
+  ])
+    assert.equal(appWindowPath(path, appPages), false, path);
+  assert.equal(appOpenPath(`nod://open${bot}`, appPages), null);
 });
 import {
   createDesktopUpdater,
@@ -424,6 +444,32 @@ test('a failed computer leaves the engine running and is retried only on an expl
   await lifecycle.close();
 });
 
+test('a computer that stalls or has no container engine can be reset while the engine still waits for Get started', async () => {
+  for (const code of ['NOD_COMPUTER_BOOT_STALLED', 'NOD_COMPUTER_DOCKER_UNAVAILABLE']) {
+    const statuses = [];
+    const replaced = [];
+    const lifecycle = createDesktopLifecycle({
+      openDatabase: async () => syntheticDatabase(),
+      prepareRuntime: async () => {
+        throw Object.assign(new Error('Synthetic computer failure'), { code });
+      },
+      replaceComputer: async () => replaced.push('replaced'),
+      validateStart: async () => {},
+      startEngine: async () => {},
+      stopEngine: async () => {},
+      onRuntimeStatus: (value) => statuses.push(value),
+      onRuntime: () => {},
+    });
+    await assert.rejects(lifecycle.warmup(), { code });
+    assert.equal(statuses.at(-1).needsComputerReset, true);
+    assert.equal(lifecycle.busy, true);
+    assert.equal(lifecycle.computerBusy, false);
+    await lifecycle.replaceComputer();
+    assert.deepEqual(replaced, ['replaced']);
+    await lifecycle.close();
+  }
+});
+
 test('a pending data move holds the engine until the computer moves it, and a failed move fails start until an explicit retry', async () => {
   const database = syntheticDatabase([], true);
   const moves = [deferred(), deferred()];
@@ -685,6 +731,7 @@ async function runningDesktop(
     readFileSync: (path) =>
       JSON.stringify(path.endsWith('posthog-host.json') ? posthogHost : appPages),
     appOpenPath,
+    appWindowPath,
     Buffer,
     trustSystemCertificates: trustCertificates,
     createStartupFeedbackClient,
@@ -862,6 +909,7 @@ async function runningDesktop(
     isQuietTime,
     watchAssistantMessages: () => () => {},
     startupErrorDetails,
+    computerNeedsReset,
     createDesktopLifecycle: (options) =>
       createDesktopLifecycle({
         ...options,
@@ -874,6 +922,8 @@ async function runningDesktop(
           if (prepareRuntime) return prepareRuntime(options);
           return { environment: {} };
         },
+        replaceComputer: () =>
+          replaceComputer({ dataRoot: join(paths.get('userData'), 'profiles', 'local') }),
       }),
     nativeTheme: { shouldUseDarkColors: false },
     safeStorage: storage.encryption,
@@ -1896,6 +1946,78 @@ test('a first Windows setup without disk space offers another folder and retries
   }
 });
 
+test('a computer that never finishes booting is replaced only after confirmation and once saved data is outside it', async (t) => {
+  let attempts = 0;
+  let answer = 1;
+  const prompts = [];
+  const database = syntheticDatabase([], true);
+  const f = await runningDesktop(t, async () => Response.json({ ok: true }), {
+    initialState: 'fresh',
+    platform: 'darwin',
+    allowStart: true,
+    openDatabase: async () => database,
+    prompt: async (options) => {
+      prompts.push(options.message);
+      return { response: answer };
+    },
+    prepareRuntime: async () => {
+      attempts++;
+      throw Object.assign(new Error('Synthetic boot stalled'), {
+        code: 'NOD_COMPUTER_BOOT_STALLED',
+      });
+    },
+  });
+  const statePath = join(f.profileRoot, 'desktop-runtime', 'state.json');
+  const saved = { version: 1, limaHome: '/synthetic', port: 54329, password: '3'.repeat(64) };
+  const failed = (count, offered) =>
+    waitFor(
+      () => {
+        assert.equal(attempts, count);
+        assert.equal(f.status().runtime.phase, 'error');
+        assert.equal(f.status().runtime.needsComputerReset, offered);
+      },
+      { attempts: 40, interval: 10 },
+    );
+  try {
+    await mkdir(dirname(statePath), { recursive: true });
+    await writeFile(statePath, JSON.stringify(saved));
+    await f.launch();
+    await f.prepare();
+    await failed(1, false);
+    const window = f.windows.find((window) => window.isVisible());
+    const event = { sender: window.webContents, senderFrame: window.webContents.mainFrame };
+    const reset = f.handlers.get('nod:runtime:reset-computer');
+    await assert.rejects(reset(event), /unavailable/);
+    assert.deepEqual(prompts, []);
+    database.pendingMove = false;
+    await f.prepare({ retry: true });
+    await failed(2, true);
+    await reset(event);
+    assert.deepEqual(prompts, ['Reset your private computer?']);
+    assert.deepEqual(JSON.parse(await readFile(statePath, 'utf8')), saved);
+    assert.equal(attempts, 2);
+    answer = 0;
+    const statusPhases = [];
+    const beforePhase = f.status().phase;
+    assert.equal(beforePhase, 'ready');
+    const childrenBefore = f.children.length;
+    const resetStatus = await reset(event);
+    assert.equal(resetStatus.runtime.phase, 'preparing');
+    assert.equal(resetStatus.runtime.needsComputerReset, false);
+    statusPhases.push(f.status().phase);
+    assert.deepEqual(JSON.parse(await readFile(statePath, 'utf8')), {
+      ...saved,
+      initializing: true,
+    });
+    await failed(3, true);
+    assert.deepEqual(statusPhases, ['ready']);
+    assert.equal(f.status().phase, 'ready');
+    assert.equal(f.children.length, childrenBefore);
+  } finally {
+    await f.close();
+  }
+});
+
 test('Windows prerequisite recovery keeps the WSL cause and installer failures in the computer status and startup log', async (t) => {
   const revealed = [];
   const cause = `Synthetic WSL missing: ${'x'.repeat(450)} HCS_E_HYPERV_NOT_INSTALLED`;
@@ -2042,6 +2164,81 @@ test('a WSL install that Nod ran reports the first ready private computer once, 
   }
 });
 
+test('a WSL failure after Welcome reports its WSL code once a launch, only while usage sharing is on', async (t) => {
+  const failures = [
+    { code: 'NOD_WSL_REQUIRED', wslCode: 'HCS_E_SERVICE_NOT_AVAILABLE', exitCode: 4294967295 },
+    { code: 'NOD_WSL_REQUIRED', wslCode: 'HCS_E_SERVICE_NOT_AVAILABLE', exitCode: 4294967295 },
+    { wslCode: 'E_ACCESSDENIED', exitCode: 4294967295, step: 'import' },
+    { code: 'NOD_COMPUTER_STORAGE_FULL' },
+  ];
+  for (const usageData of [false, true]) {
+    let attempt = 0;
+    const f = await runningDesktop(
+      t,
+      async (resource) =>
+        new URL(resource).pathname === '/api/session'
+          ? Response.json({
+              settings: { usageData, onboardingCompleted: true },
+              analytics: { enabled: true },
+            })
+          : Response.json({ ok: true }),
+      {
+        initialState: 'fresh',
+        platform: 'win32',
+        packaged: true,
+        buildMetadata: { release: true },
+        allowStart: true,
+        installWsl: async () => assert.fail('No install is needed.'),
+        prepareRuntime: async () => {
+          throw Object.assign(new Error('Synthetic private-path WSL failure'), failures[attempt++]);
+        },
+      },
+    );
+    const events = () => f.nativeAnalytics.filter((item) => item.event === 'wsl_failure_observed');
+    try {
+      await mkdir(f.profileRoot, { recursive: true });
+      await writeFile(
+        join(f.profileRoot, 'wsl-install.json'),
+        JSON.stringify({ requestedAt: '2020-01-01T10:00:00.000Z', trigger: 'automatic' }),
+      );
+      await f.launch();
+      await f.prepare();
+      for (let retry = 1; retry < failures.length; retry++) {
+        await waitFor(() => assert.equal(attempt, retry), { attempts: 80, interval: 10 });
+        await f.prepare({ retry: true });
+      }
+      await waitFor(() => assert.equal(attempt, failures.length), { attempts: 80, interval: 10 });
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      if (!usageData) {
+        assert.equal(events().length, 0);
+        continue;
+      }
+      assert.deepEqual(
+        events().map(({ properties }) =>
+          Object.fromEntries(
+            Object.entries(properties).filter(([key]) => key.startsWith('failure_')),
+          ),
+        ),
+        [
+          {
+            failure_code: 'NOD_WSL_REQUIRED',
+            failure_wsl_code: 'HCS_E_SERVICE_NOT_AVAILABLE',
+            failure_exit_code: 4294967295,
+          },
+          {
+            failure_wsl_code: 'E_ACCESSDENIED',
+            failure_exit_code: 4294967295,
+            failure_step: 'import',
+          },
+        ],
+      );
+      assert.doesNotMatch(JSON.stringify(events()), /private-path/);
+    } finally {
+      await f.close();
+    }
+  }
+});
+
 test('the installer hands its WSL install to the app and markers without a trigger stay silent', async (t) => {
   for (const handoff of [false, true]) {
     const f = await runningDesktop(
@@ -2147,6 +2344,142 @@ test('a WSL install still waiting for a restart shows the restart step instead o
         () => '',
       );
       assert.doesNotMatch(log, /WSL install failed/);
+    } finally {
+      await f.close();
+    }
+  }
+});
+
+test('a failed WSL install names the Windows exit code and offers Install WSL again', async (t) => {
+  for (const exitCode of [1, 1223, undefined]) {
+    let installs = 0;
+    const f = await runningDesktop(
+      t,
+      async (resource, options) =>
+        new URL(resource).pathname === '/api/account' && options?.method === 'PATCH'
+          ? Response.json({ settings: { usageData: true } })
+          : Response.json({ ok: true }),
+      {
+        initialState: 'fresh',
+        platform: 'win32',
+        allowStart: true,
+        prompt: async () => ({ response: 0 }),
+        installWsl: async () => {
+          installs++;
+          throw Object.assign(new Error('Nod runtime command failed (synthetic).'), { exitCode });
+        },
+        prepareRuntime: async () => {
+          throw Object.assign(new Error('Synthetic WSL missing'), { code: 'NOD_WSL_REQUIRED' });
+        },
+      },
+    );
+    try {
+      await f.storage.store.save({ welcome: { usageData: true, continued: true } });
+      await f.launch();
+      await f.prepare();
+      await waitFor(
+        () => {
+          assert.equal(installs, 1);
+          const runtime = f.status().runtime;
+          assert.equal(runtime?.phase, 'error');
+          assert.equal(runtime?.needsWsl, true);
+          assert.match(
+            runtime?.message ?? '',
+            exitCode === 1223
+              ? /^WSL wasn’t installed because the Windows administrator prompt was cancelled\. Select Install WSL to try again\.$/
+              : exitCode === 1
+                ? /^Windows couldn’t install WSL \(exit code 1\)\. Select Install WSL to try again\./
+                : /^Windows couldn’t install WSL\. Select Install WSL to try again\./,
+          );
+          assert.deepEqual(
+            JSON.parse(
+              JSON.stringify(
+                f.children[0].sent.filter((message) => message.type === 'nod-runtime').at(-1)
+                  ?.error,
+              ),
+            ),
+            { code: 'NOD_WSL_REQUIRED', message: runtime.message },
+          );
+        },
+        { attempts: 80, interval: 10 },
+      );
+      const engine = f.windows.find((window) => window.url?.startsWith('http://'));
+      assert.ok(engine);
+      await assert.rejects(
+        f.handlers.get('nod:runtime:install-wsl')({
+          sender: engine.webContents,
+          senderFrame: engine.webContents.mainFrame,
+        }),
+        /synthetic/,
+      );
+      assert.equal(installs, 2);
+    } finally {
+      await f.close();
+    }
+  }
+});
+
+test('a WSL install that still has no hypervisor after a restart stops offering Install WSL', async (t) => {
+  for (const wslCode of ['HCS_E_HYPERV_NOT_INSTALLED', 'HCS_E_SERVICE_NOT_AVAILABLE']) {
+    const blocked = wslCode === 'HCS_E_HYPERV_NOT_INSTALLED';
+    let installs = 0;
+    let attempts = 0;
+    const f = await runningDesktop(
+      t,
+      async (resource, options) =>
+        new URL(resource).pathname === '/api/account' && options?.method === 'PATCH'
+          ? Response.json({ settings: { usageData: true } })
+          : Response.json({ ok: true }),
+      {
+        initialState: 'fresh',
+        platform: 'win32',
+        allowStart: true,
+        installWsl: async () => {
+          installs++;
+        },
+        prepareRuntime: async () => {
+          attempts++;
+          throw Object.assign(new Error('Synthetic WSL start failure'), {
+            code: 'NOD_WSL_REQUIRED',
+            wslCode,
+          });
+        },
+      },
+    );
+    const settled = (count) =>
+      waitFor(
+        () => {
+          assert.equal(attempts, count);
+          assert.equal(f.status().runtime?.phase, 'error');
+          assert.equal(f.status().runtime?.needsWsl, !blocked);
+          if (blocked) {
+            assert.match(f.status().runtime?.message ?? '', /^WSL is installed.*virtualization/);
+            assert.equal(
+              f.children[0].sent.filter((message) => message.type === 'nod-runtime').at(-1)?.error
+                ?.message,
+              f.status().runtime.message,
+            );
+          }
+        },
+        { attempts: 80, interval: 10 },
+      );
+    try {
+      await mkdir(f.profileRoot, { recursive: true });
+      await writeFile(
+        join(f.profileRoot, 'wsl-install.json'),
+        JSON.stringify({
+          requestedAt: '2020-01-01T10:00:00.000Z',
+          installedAt: '2020-01-01T10:05:00.000Z',
+          trigger: 'manual',
+        }),
+      );
+      await f.storage.store.save({ welcome: { usageData: true, continued: true } });
+      await f.launch();
+      await f.prepare();
+      await settled(1);
+      await f.prepare({ retry: true });
+      await settled(2);
+      assert.equal(installs, 0);
     } finally {
       await f.close();
     }
@@ -2306,6 +2639,7 @@ test('local selection shows startup progress and hands off to app onboarding bef
       const page = new JSDOM(html, {
         url: 'file:///synthetic/setup.html?firstSetup=true',
         runScripts: 'outside-only',
+        pretendToBeVisual: true,
       });
       t.after(() => page.window.close());
       page.window.matchMedia = () => ({ matches: true });
@@ -2458,6 +2792,7 @@ test('native startup recovery keeps current status and serializes retry, prerequ
       const page = new JSDOM(await readFile(join(output, 'index.html'), 'utf8'), {
         url: 'file:///synthetic/setup.html?firstSetup=false',
         runScripts: 'outside-only',
+        pretendToBeVisual: true,
       });
       t.after(() => page.window.close());
       const initial = deferred();
@@ -2532,7 +2867,12 @@ test('native startup recovery keeps current status and serializes retry, prerequ
           ?.textContent.includes('Synthetic retry failed'),
       );
       publish({ phase: 'preparing', runtime: { phase: 'downloading', progress: 0.42 } });
-      await settle(() => page.window.document.querySelector('progress')?.value === 0.42);
+      await settle(
+        () =>
+          page.window.document
+            .querySelector('[role="progressbar"]')
+            ?.getAttribute('aria-valuenow') === '0.42',
+      );
       assert.equal(page.window.document.querySelector('[role="alert"]'), null);
       assert.equal(page.window.document.querySelector('.recovery-actions button'), null);
       publish({ phase: 'error', error: 'Synthetic prerequisite failure', needsWsl: true });
@@ -2573,6 +2913,7 @@ test('native startup preserves saved metadata failures until retry without repla
       const page = new JSDOM(await readFile(join(output, 'index.html'), 'utf8'), {
         url: 'file:///synthetic/setup.html?firstSetup=true',
         runScripts: 'outside-only',
+        pretendToBeVisual: true,
       });
       t.after(() => page.window.close());
       const metadata = deferred();
@@ -6373,6 +6714,7 @@ test('remote setup remains visible and navigable while the encrypted server toke
     const page = new JSDOM(html, {
       url: `file:///synthetic/setup.html?${new URLSearchParams(window.query)}`,
       runScripts: 'outside-only',
+      pretendToBeVisual: true,
     });
     t.after(() => page.window.close());
     page.window.matchMedia = () => ({ matches: false });
@@ -7012,6 +7354,7 @@ test('native onboarding replay keeps server recovery reachable without restartin
         const page = new JSDOM(html, {
           url: `file:///synthetic/setup.html?${new URLSearchParams(window.query)}`,
           runScripts: 'outside-only',
+          pretendToBeVisual: true,
         });
         t.after(() => page.window.close());
         page.window.matchMedia = () => ({ matches: false });
@@ -8260,6 +8603,90 @@ test('declining a manual update retry and failed background checks never repeat 
     if (manual) assert.match(prompts[0].detail, /Synthetic update service unavailable/);
     assert.equal(f.externalURLs.length, 0);
     assert.equal(f.updateMenu.enabled, true);
+  }
+});
+
+test('a failed update check reports its bounded cause once a launch, only while usage sharing is on', async (t) => {
+  const failures = [
+    { code: 'ECONNRESET', syscall: 'read' },
+    { code: 'ECONNRESET', syscall: 'read' },
+    { code: 'ECONNRESET', syscall: 'read' },
+    { code: 'RUNTIME_DISK_SPACE' },
+    { status: 503 },
+  ];
+  for (const usageData of [false, true]) {
+    let attempt = 0;
+    const updater = {
+      check: async () => {
+        throw Object.assign(
+          new Error('Synthetic private-path update failure'),
+          failures[attempt++],
+        );
+      },
+    };
+    const f = await runningDesktop(
+      t,
+      async (resource) =>
+        new URL(resource).pathname === '/api/session'
+          ? Response.json({
+              settings: { usageData, onboardingCompleted: true },
+              analytics: { enabled: true },
+            })
+          : Response.json({ ok: true }),
+      {
+        initialState: 'fresh',
+        packaged: true,
+        buildMetadata: { release: true },
+        allowStart: true,
+        prepareRuntime: async () => {},
+      },
+    );
+    const events = () => f.nativeAnalytics.filter((item) => item.event === 'desktop_update_failed');
+    try {
+      await f.launch();
+      await assert.rejects(f.checkUpdates(updater, false), /private-path/);
+      await f.prepare();
+      for (let index = 1; index < failures.length; index++)
+        await assert.rejects(f.checkUpdates(updater, false), /private-path/);
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      if (!usageData) {
+        assert.equal(events().length, 0);
+        continue;
+      }
+      assert.deepEqual(
+        events().map(({ properties }) =>
+          Object.fromEntries(
+            Object.entries(properties).filter(
+              ([key]) => key === 'phase' || key === 'trigger' || key.startsWith('failure_'),
+            ),
+          ),
+        ),
+        [
+          {
+            phase: 'checking',
+            trigger: 'automatic',
+            failure_code: 'ECONNRESET',
+            failure_class: 'Error',
+            failure_syscall: 'read',
+          },
+          {
+            phase: 'checking',
+            trigger: 'automatic',
+            failure_code: 'RUNTIME_DISK_SPACE',
+            failure_class: 'Error',
+          },
+          {
+            phase: 'checking',
+            trigger: 'automatic',
+            failure_class: 'Error',
+            failure_http_status: 503,
+          },
+        ],
+      );
+      assert.doesNotMatch(JSON.stringify(events()), /private-path/);
+    } finally {
+      await f.close();
+    }
   }
 });
 
@@ -10180,12 +10607,20 @@ test('manual update failures offer only the official download page without anoth
 
 test('update release lookup and metadata failures keep their HTTP status', async () => {
   const request = async () => new Response(null, { status: 503 });
-  await assert.rejects(createUpdateSource({ fetch: request }).latest('0.1.0'), /HTTP 503/);
+  await assert.rejects(createUpdateSource({ fetch: request }).latest('0.1.0'), (error) => {
+    assert.match(error.message, /HTTP 503/);
+    assert.equal(error.status, 503);
+    return true;
+  });
   await assert.rejects(
     createUpdateSource({ sourceUrl: 'https://updates.example.invalid/nod', fetch: request }).latest(
       '0.1.0',
     ),
-    /HTTP 503/,
+    (error) => {
+      assert.match(error.message, /HTTP 503/);
+      assert.equal(error.status, 503);
+      return true;
+    },
   );
 });
 
@@ -12618,6 +13053,7 @@ test('the built startup report form requires exact review and keeps uncertain se
   const page = new JSDOM(await readFile(join(output, 'index.html'), 'utf8'), {
     url: 'file:///synthetic/setup.html?firstSetup=false',
     runScripts: 'outside-only',
+    pretendToBeVisual: true,
   });
   t.after(() => page.window.close());
   const requests = [];

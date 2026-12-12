@@ -5,10 +5,12 @@ import {
   type ArtifactSort,
   type ArtifactType,
 } from '../../shared/attachment-kind';
-import type { ArtifactEntry, ArtifactVersion } from '../../shared/contracts';
+import type { Artifact, ArtifactEntry, ArtifactVersion } from '../../shared/contracts';
+import type { Bot } from '../lib/bots';
 import { ActionMenu, ActionMenuItem } from '../components/action-menu';
 import { useArtifactDrawer } from '../components/artifact-context';
 import { ArtifactWorkspace } from '../components/artifact-drawer';
+import { AttachTargets } from '../components/file-actions';
 import { DataThumbnail, thumbnailKinds } from '../components/attachment-card';
 import { FileGlyph } from '../components/attachment-glyph';
 import type { ImagePreview } from '../components/attachment-images';
@@ -24,15 +26,16 @@ import {
   Trash2,
   type IconComponent,
 } from '../components/icons';
-import { PageTitle } from '../components/page-title';
 import {
+  AlertDialog,
   Button,
-  Dialog,
   DialogContent,
   DialogTitle,
   Loading,
   Notice,
   SearchField,
+  Toggle,
+  ToggleGroup,
 } from '../components/ui';
 import { usePageData } from '../hooks/use-page-data';
 import { api, errorMessage } from '../lib/api';
@@ -163,7 +166,13 @@ function ArtifactCards({
   );
 }
 
-export function Artifacts() {
+export function Artifacts({
+  bots = [],
+  onAttach,
+}: {
+  bots?: Bot[];
+  onAttach?(artifact: Artifact, botId?: string): void;
+}) {
   const [query, setQuery] = useState('');
   const [search, setSearch] = useState('');
   useEffect(() => {
@@ -229,10 +238,11 @@ export function Artifacts() {
     }
   };
   useEffect(() => {
+    if (onAttach) return;
     const attached = () => navigate('/');
     window.addEventListener('nod:attach-artifact', attached);
     return () => window.removeEventListener('nod:attach-artifact', attached);
-  }, []);
+  }, [onAttach]);
   const files: ImagePreview[] = (opened?.versions ?? []).map(({ version, artifact }) => ({
     id: artifact.id,
     url: artifact.url,
@@ -268,13 +278,10 @@ export function Artifacts() {
       setLoadingOlder(false);
     }
   };
-  return (
+  const workspace = (
     <ArtifactWorkspace files={files} className="artifacts-workspace">
       <div className="artifacts-scroll">
         <div className="content-page secondary-page artifacts-page">
-          <header className="page-heading secondary-heading">
-            <PageTitle path="/artifacts" />
-          </header>
           <div className="artifacts-toolbar">
             <SearchField
               className="artifacts-search"
@@ -321,26 +328,24 @@ export function Artifacts() {
               {list ? <LayoutGrid size={16} /> : <List size={16} />}
             </Button>
           </div>
-          <div className="artifacts-types" role="group" aria-label="Show one type">
+          <ToggleGroup
+            className="artifacts-types"
+            aria-label="Show one type"
+            value={type ? [type] : []}
+            onValueChange={([value]) => setType(value ?? null)}
+          >
             {artifactTypes.map((item) => {
               const Icon = typeIcons[item];
               return (
-                <button
-                  type="button"
-                  key={item}
-                  className="artifacts-type"
-                  data-type={item}
-                  aria-pressed={type === item}
-                  onClick={() => setType(type === item ? null : item)}
-                >
+                <Toggle key={item} value={item} className="artifacts-type" data-type={item}>
                   <span className="artifacts-type-tile" aria-hidden="true">
                     <Icon size={20} strokeWidth={1.75} />
                   </span>
                   {typeLabels[item]}
-                </button>
+                </Toggle>
               );
             })}
-          </div>
+          </ToggleGroup>
           <div data-analytics-private>
             {error ? (
               <>
@@ -394,13 +399,13 @@ export function Artifacts() {
           </div>
         </div>
       </div>
-      <Dialog
+      <AlertDialog
         open={deleting !== null}
         onOpenChange={(open) => {
           if (!open && !busy) setDeleting(null);
         }}
       >
-        <DialogContent aria-describedby={undefined}>
+        <DialogContent>
           <DialogTitle>Delete {deleting?.title}?</DialogTitle>
           <p className="field-hint">
             Every version is deleted and the artifact is removed from the chat it was made in. This
@@ -416,7 +421,12 @@ export function Artifacts() {
             </Button>
           </div>
         </DialogContent>
-      </Dialog>
+      </AlertDialog>
     </ArtifactWorkspace>
+  );
+  return onAttach ? (
+    <AttachTargets.Provider value={{ bots, onAttach }}>{workspace}</AttachTargets.Provider>
+  ) : (
+    workspace
   );
 }

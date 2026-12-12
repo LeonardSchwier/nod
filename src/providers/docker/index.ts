@@ -1,10 +1,14 @@
 import { posix, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
 import type { ConnectedCli, Workspace } from '../../ports/computer.ts';
 import { threadIdentity } from '../../ports/thread-identity.ts';
 import {
+  botAccount,
+  retireWorkspaceBot,
   runWorkspaceCommand,
   WorkspaceCommandError,
+  type BotAccount,
   type WorkspaceCommandLauncher,
 } from './command.ts';
 
@@ -24,6 +28,14 @@ const artifactReadFailures = new Map([
   ['missing', 'No file exists at that workspace path.'],
   ['not_file', 'That workspace path is not a regular file.'],
   ['too_large', 'The workspace file is larger than the allowed size.'],
+  ['no_space', 'The workspace file operation failed (out of disk space).'],
+  ['permission', 'The workspace file operation failed (permission denied).'],
+  ['read_only', 'The workspace file operation failed (read-only filesystem).'],
+  ['name_too_long', 'The workspace file operation failed (filename too long).'],
+  ['is_directory', 'The workspace file operation failed (path is a directory).'],
+  ['not_directory', 'The workspace file operation failed (parent path is not a directory).'],
+  ['symlink', 'The workspace file operation failed (symlink blocked).'],
+  ['missing_base', 'The workspace file operation failed (workspace directory missing).'],
 ]);
 
 export const artifactReadProgram = `import os,sys,json,stat
@@ -66,18 +78,23 @@ finally:
  for fd in reversed(fds): os.close(fd)
 `;
 
-export const artifactWriteProgram = `import os,sys,json,stat,base64
+export const artifactWriteProgram = `import os,sys,json,stat,base64,errno
 r=json.load(sys.stdin)
 fds=[]
+def fail(reason):
+ sys.stderr.write(reason)
+ sys.exit(1)
 try:
+ os.umask(0o022)
  parts=r['path'].split('/')
  if not parts or any(p in ['', '.', '..'] for p in parts): raise ValueError()
  temporary=r['temporary']
  if not temporary.startswith('.nod-upload-') or '/' in temporary: raise ValueError()
- fd=os.open(r['base'],os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+ try: fd=os.open(r['base'],os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+ except FileNotFoundError: fail('missing_base')
  fds.append(fd)
  for part in parts[:-1]:
-  try: os.mkdir(part,mode=0o700,dir_fd=fd)
+  try: os.mkdir(part,mode=0o755,dir_fd=fd)
   except FileExistsError: pass
   fd=os.open(part,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW,dir_fd=fd)
   fds.append(fd)
@@ -90,7 +107,7 @@ try:
   if offset<0 or len(data)>524288: raise ValueError()
   flags=os.O_WRONLY|os.O_NOFOLLOW|os.O_NONBLOCK
   flags=flags|(os.O_CREAT|os.O_EXCL if offset==0 else os.O_APPEND)
-  file=os.open(temporary,flags,mode=0o600,dir_fd=fd)
+  file=os.open(temporary,flags,mode=0o644,dir_fd=fd)
   fds.append(file)
   info=os.fstat(file)
   if not stat.S_ISREG(info.st_mode) or info.st_size!=offset: raise ValueError()
@@ -102,11 +119,21 @@ try:
    os.fsync(file)
    os.replace(temporary,parts[-1],src_dir_fd=fd,dst_dir_fd=fd)
    os.fsync(fd)
+except OSError as e:
+ codes={errno.ENOSPC:'no_space',errno.EDQUOT:'no_space',errno.EROFS:'read_only',errno.EACCES:'permission',errno.EPERM:'permission',errno.ENAMETOOLONG:'name_too_long',errno.EISDIR:'is_directory',errno.ENOTDIR:'not_directory',errno.ELOOP:'symlink'}
+ code=codes.get(e.errno)
+ if code: fail(code)
+ sys.exit(1)
 except Exception:
  sys.exit(1)
 finally:
  for fd in reversed(fds): os.close(fd)
 `;
+
+const daemonUnavailable =
+  /cannot connect to the docker daemon|is the docker daemon running|error during connect|write eof|connection refused|container .* is not running|no such container|container .* is restarting/i;
+const daemonRecoveryTimeoutMs = 15_000;
+const daemonRecoveryIntervalMs = 250;
 
 export function createDockerWorkspace(options: {
   container: string;
@@ -114,16 +141,51 @@ export function createDockerWorkspace(options: {
   spawn?: WorkspaceCommandLauncher;
   ready?(signal?: AbortSignal): Promise<void>;
   available?(): boolean;
+  recoveryTimeoutMs?: number;
+  recoveryIntervalMs?: number;
 }): Workspace {
-  const command = (threadId: string, args: string[], input: CommandInput) =>
-    runWorkspaceCommand({
-      container: options.container,
-      threadId,
-      args,
-      ...input,
-      spawn: options.spawn,
-    });
   const ready = options.ready;
+  const recoveryTimeoutMs = options.recoveryTimeoutMs ?? daemonRecoveryTimeoutMs;
+  const recoveryIntervalMs = options.recoveryIntervalMs ?? daemonRecoveryIntervalMs;
+  const command = async (threadId: string, args: string[], input: CommandInput) => {
+    try {
+      return await runWorkspaceCommand({
+        container: options.container,
+        threadId,
+        args,
+        ...input,
+        spawn: options.spawn,
+      });
+    } catch (error) {
+      if (error instanceof WorkspaceCommandError && error.uncertain && error.stop) {
+        const stop = error.stop;
+        error.stop = async (signal) => {
+          const deadline = Date.now() + recoveryTimeoutMs;
+          let waitMs = recoveryIntervalMs;
+          while (true) {
+            signal?.throwIfAborted();
+            try {
+              await stop(signal);
+              return;
+            } catch (cause) {
+              const remaining = deadline - Date.now();
+              if (
+                signal?.aborted ||
+                remaining <= 0 ||
+                !daemonUnavailable.test(cause instanceof Error ? cause.message : String(cause))
+              )
+                throw cause;
+              if (ready) await ready(signal);
+              const wait = Math.min(waitMs, deadline - Date.now());
+              waitMs = Math.min(waitMs * 2, Math.max(recoveryIntervalMs, 1000));
+              if (wait > 0) await delay(wait, undefined, { signal });
+            }
+          }
+        };
+      }
+      throw error;
+    }
+  };
   const run = ready
     ? async (threadId: string, args: string[], input: CommandInput) => {
         await ready(input.signal);
@@ -136,6 +198,13 @@ export function createDockerWorkspace(options: {
       'Installed: Node, Python (pypdf, pdfplumber, pillow_heif, openpyxl, python-docx, python-pptx), LibreOffice (soffice), ffmpeg, yt-dlp, poppler-utils, qpdf, Ghostscript, Tesseract OCR, git, curl, ripgrep, jq and pipx. Install trusted Python libraries with pip install <package>, trusted CLIs with npm install -g <package> or pipx install <package>; /home/node persists across tasks and restarts. You have no sudo or display, so use a CLI or a web app in the browser, and IPv4 for internet access. Keep outputs in this workspace and never install on the owner\u2019s device.',
     runCommand: run,
     runConnectedCommand: run,
+    retireBot: (id, bot) =>
+      retireWorkspaceBot({
+        container: options.container,
+        threadId: id,
+        bot,
+        spawn: options.spawn,
+      }),
     available: options.available,
   });
 }
@@ -148,6 +217,7 @@ type CommandInput = {
   maxBytes?: number;
   onData?(chunk: Buffer): void;
   session?: boolean;
+  bot?: BotAccount;
 };
 type CommandResult = { stdout: Buffer; stderr: Buffer; exitCode: number };
 
@@ -160,20 +230,24 @@ export function createCommandWorkspace(options: {
     args: string[],
     input: CommandInput & { environment: Record<string, string>; cli: ConnectedCli },
   ): Promise<CommandResult>;
+  retireBot?(id: string, bot: BotAccount): Promise<void>;
   available?(): boolean;
 }): Workspace {
   let unavailable: string | undefined;
   let disposed = false;
   let lifecycle = new AbortController();
+  const shutdown = new AbortController();
   let recovery: Promise<string | undefined> | undefined;
   const pending = new Set<Promise<unknown>>();
   function recover(error: WorkspaceCommandError) {
+    if (unavailable) return Promise.resolve(unavailable);
     const current = (async (previous) => {
       lifecycle.abort();
       await Promise.allSettled([previous, ...pending]);
+      if (unavailable) return unavailable;
       try {
         if (!error.stop) throw new Error('Its processes cannot be checked.');
-        await error.stop();
+        await error.stop(shutdown.signal);
         lifecycle = new AbortController();
       } catch (cause) {
         unavailable ??= `${error.message} Nod could not confirm that its processes stopped: ${cause instanceof Error ? cause.message : String(cause)} Restart Nod before continuing.`;
@@ -225,9 +299,25 @@ export function createCommandWorkspace(options: {
   const available = () => !disposed && !unavailable && options.available?.() !== false;
   return {
     connectedCliAvailable: Boolean(options.runConnectedCommand),
+    ...(options.retireBot
+      ? {
+          retireBot: async (threadId: string, bot: BotAccount) => {
+            if (disposed)
+              throw new Error('The workspace is unavailable. Restart Nod before continuing.');
+            const operation = options.retireBot!(threadIdentity(threadId), botAccount(bot));
+            pending.add(operation);
+            try {
+              await operation;
+            } finally {
+              pending.delete(operation);
+            }
+          },
+        }
+      : {}),
     available,
     dispose: async () => {
       disposed = true;
+      shutdown.abort();
       lifecycle.abort();
       await Promise.allSettled([...pending]);
     },
@@ -306,12 +396,41 @@ export function createCommandWorkspace(options: {
       const id = threadIdentity(input.threadId);
       if (resolve(input.workspacePath) !== resolve(options.workspaceRoot, id))
         throw new Error('The task workspace does not match its configured root.');
+      const bot = input.bot && botAccount(input.bot);
+      const root = `/workspace/${id}`;
+      const path = bot ? `${root}/bots/${bot.id}` : root;
+      const step = async (script: string, owner?: BotAccount) => {
+        const result = await command(id, ['/bin/sh', '-c', script], {
+          signal: input.signal,
+          timeoutMs: 30_000,
+          ...(owner ? { bot: owner } : {}),
+        });
+        if (result.exitCode)
+          throw new Error(
+            `The bot folders could not be prepared: ${result.stderr.toString().trim() || `exit code ${result.exitCode}`}.`,
+          );
+      };
+      let ready: Promise<void> | undefined;
+      const prepare = () =>
+        (ready ??= (async () => {
+          await step(
+            `chmod 755 ${root} && mkdir -p ${root}/team ${root}/bots && chmod 1777 ${root}/team ${root}/bots && cd ${root} && for p in bots/${bot!.id} team/${bot!.id}.md; do if [ -e "$p" ] || [ -L "$p" ]; then [ "$(stat -c %u "$p")" = ${bot!.uid} ] || mv -- "$p" "$(dirname "$p")/.taken-$(date +%s%N)-$(basename "$p")"; fi; done`,
+          );
+          await step(
+            `mkdir -p ${path}/.home && [ "$(stat -c %u ${path})" = "$(id -u)" ] && ln -sfn ../../team ${path}/team`,
+            bot,
+          );
+        })().catch((error) => {
+          ready = undefined;
+          throw error;
+        }));
       const connected = options.runConnectedCommand;
       return {
-        path: `/workspace/${id}`,
+        path,
         instructions: options.instructions,
         available,
         async exec(script, { input: stdin, signal, timeoutMs = 600_000, onData, notices } = {}) {
+          if (bot) await prepare();
           const result = await command(
             id,
             [
@@ -328,6 +447,7 @@ export function createCommandWorkspace(options: {
               timeoutMs: Math.max(1000, timeoutMs),
               onData: onData ?? (() => {}),
               session: notices,
+              ...(bot ? { bot } : {}),
             },
           );
           return { exitCode: result.exitCode };

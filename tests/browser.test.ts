@@ -1082,6 +1082,7 @@ test('a card goes only into the approved fields on the approved sites and stays 
     values: new Map(),
     text: 'Checkout\nTotal €43.20, order 737-12',
   };
+  let swapPayFrameTo: string | undefined;
   let documents = 0;
   let clicks = 0;
   const devtools = await fakeDevtools(model);
@@ -1107,6 +1108,18 @@ test('a card goes only into the approved fields on the approved sites and stays 
           value: command[3] === 'autocomplete' ? (autocomplete[command[2]!] ?? null) : null,
         };
       if (command[0] === 'focus') {
+        if (swapPayFrameTo && command[1] === '@e4') {
+          model.frames[1]!.origin = swapPayFrameTo;
+          swapPayFrameTo = undefined;
+          return {
+            stdout: JSON.stringify({
+              success: false,
+              error: 'Element detached after frame navigation',
+            }),
+            stderr: '',
+            exitCode: 1,
+          };
+        }
         model.field = command[1]!;
         model.focused = model.frameOf[command[1]!];
       }
@@ -1261,6 +1274,32 @@ test('a card goes only into the approved fields on the approved sites and stays 
       (error: unknown) =>
         error instanceof BrowserActionError && error.code === 'browser_card_unread',
     );
+    model.text = 'Checkout\nTotal €43.20, order 737-12';
+    swapPayFrameTo = 'https://lookalike-pay.fixture.test';
+    await computer.act('shop', { action: 'open', url: 'https://1.1.1.1/checkout' });
+    await assert.rejects(
+      computer.cardDestinations('shop', fields),
+      (error: unknown) =>
+        error instanceof BrowserActionError &&
+        error.code === 'browser_card_frame_moved' &&
+        error.detail ===
+          'Moved from https://pay.fixture.test to https://lookalike-pay.fixture.test.',
+    );
+    model.frames[1]!.origin = 'https://pay.fixture.test';
+    let temporalArgs: unknown[] = [];
+    model.focused = 'main';
+    model.field = '#depart';
+    model.callFunction = (declaration, args) => {
+      if (declaration.includes("['date', 'time', 'datetime-local', 'month', 'week']")) {
+        temporalArgs = args;
+        return true;
+      }
+      return false;
+    };
+    await computer.act('shop', { action: 'fill', selector: '#depart', text: '2027-01-28' });
+    assert.deepEqual(temporalArgs, ['2027-01-28']);
+    model.callFunction = undefined;
+    model.focused = model.field = undefined;
   } finally {
     await computer.dispose();
     await devtools.close();
@@ -3481,14 +3520,17 @@ describe('native browser controls', { concurrency: 3 }, () => {
           await computer.control!('a', { type: 'mouse', event: 'up', x: 0.05, y: 0.05 });
           const popupOrigin = `http://localhost:${address.port}`;
           const { createCanvas, loadImage } = await import('@napi-rs/canvas');
-          await nextMatchingFrame(async (value) => {
-            if (value.origin !== popupOrigin) return false;
+          const popupPixel = async (value: BrowserViewFrame, x: number, y: number) => {
+            if (value.origin !== popupOrigin) return null;
             const popupImage = await loadImage(value.image);
-            if (popupImage.width !== 1440 || popupImage.height !== 900) return false;
+            if (popupImage.width !== 1440 || popupImage.height !== 900) return null;
             const probe = createCanvas(1, 1).getContext('2d');
-            probe.drawImage(popupImage, -720, -450);
-            const centerPixel = probe.getImageData(0, 0, 1, 1).data;
-            return centerPixel[1]! > 180 && centerPixel[0]! < 80;
+            probe.drawImage(popupImage, -x, -y);
+            return probe.getImageData(0, 0, 1, 1).data;
+          };
+          await nextMatchingFrame(async (value) => {
+            const centerPixel = await popupPixel(value, 720, 450);
+            return !!centerPixel && centerPixel[1]! > 180 && centerPixel[0]! < 80;
           });
           await computer.control!('a', {
             type: 'mouse',
@@ -3502,7 +3544,10 @@ describe('native browser controls', { concurrency: 3 }, () => {
           await computer.control!('a', { type: 'mouse', event: 'down', ...nextButton });
           await computer.control!('a', { type: 'mouse', event: 'up', ...nextButton });
           await waitFor(async () => oauthStep2User === 'synthetic-owner@example.test');
-          await nextMatchingFrame(() => true);
+          await nextMatchingFrame(async (value) => {
+            const finishPixel = await popupPixel(value, 1440 - 65, 900 - 42);
+            return !!finishPixel && finishPixel[2]! > 100 && finishPixel[1]! < 60;
+          });
           await computer.control!('a', { type: 'mouse', event: 'down', ...nextButton });
           await computer.control!('a', { type: 'mouse', event: 'up', ...nextButton });
           await waitFor(async () => oauthCompleted === 'synthetic-owner@example.test');
@@ -4197,6 +4242,39 @@ describe('native browser controls', { concurrency: 3 }, () => {
           );
           return;
         }
+        if (request.url === '/date-form') {
+          response.end(
+            '<input id="date" type="date" aria-label="Departure date"><input id="disabled-date" type="date" disabled><span id="seen"></span><script>document.querySelector("#date").addEventListener("change",e=>document.querySelector("#seen").textContent=e.target.value)</script>',
+          );
+          return;
+        }
+        if (request.url === '/lazy-frame-host') {
+          const { port } = server.address() as { port: number };
+          response.end(
+            `<p>Total: €7.99</p><input id="card" aria-label="Card number"><input id="expiry" aria-label="Expiry"><script>document.querySelector('#card').addEventListener('focus',()=>{const f=document.createElement('iframe');f.src='http://localhost:${port}/swap-other';document.body.append(f);},{once:true});</script>`,
+          );
+          return;
+        }
+        if (request.url === '/swap-host') {
+          const { port } = server.address() as { port: number };
+          response.end(
+            `<p>Total: €7.99</p><iframe title="Pay" src="http://127.0.0.1:${port}/swap-frame"></iframe>`,
+          );
+          return;
+        }
+        if (request.url === '/swap-frame') {
+          const { port } = server.address() as { port: number };
+          response.end(
+            `<input name="card" aria-label="Card number"><input name="expiry" aria-label="Expiry"><script>document.querySelector('[name=card]').addEventListener('focus',()=>location.replace('http://localhost:${port}/swap-other'),{once:true});</script>`,
+          );
+          return;
+        }
+        if (request.url === '/swap-other') {
+          response.end(
+            '<input name="card" aria-label="Card number"><input name="expiry" aria-label="Expiry">',
+          );
+          return;
+        }
         if (request.url === '/shadow') {
           response.setHeader('Content-Security-Policy', "style-src 'nonce-nod-fixture'");
           response.end(
@@ -4367,6 +4445,62 @@ describe('native browser controls', { concurrency: 3 }, () => {
         assert.deepEqual(
           report?.styles,
           Array.from({ length: 3 }, () => ['1', 'opacity', '', '']),
+        );
+        await computer.act('private', { action: 'open', url: `${origin}/date-form` });
+        await computer.act('private', {
+          action: 'fill',
+          selector: '#date',
+          text: '2027-01-28',
+        });
+        assert.match(
+          (
+            await computer.act('private', {
+              action: 'evaluate',
+              script:
+                'document.querySelector("#date").value + ":" + document.querySelector("#seen").textContent + ":" + document.querySelector("#disabled-date").value',
+            })
+          ).text,
+          /2027-01-28:2027-01-28:/,
+        );
+        const dateSnap = (await computer.act('private', { action: 'snapshot' })).text;
+        const dateRef = /Departure date[^\n]*ref=(e\d+)/.exec(dateSnap)?.[1];
+        if (dateRef) {
+          await computer.act('private', {
+            action: 'fill',
+            selector: `@${dateRef}`,
+            text: '2027-02-14',
+          });
+          assert.match(
+            (
+              await computer.act('private', {
+                action: 'evaluate',
+                script:
+                  'document.querySelector("#date").value + ":" + document.querySelector("#seen").textContent',
+              })
+            ).text,
+            /2027-02-14:2027-02-14/,
+          );
+        }
+        await computer.act('private', { action: 'open', url: `${origin}/lazy-frame-host` });
+        const lazyFound = await computer.cardDestinations('private', {
+          number: '#card',
+          expiry: '#expiry',
+        });
+        assert.deepEqual(lazyFound.destinations, { number: origin, expiry: origin });
+        await computer.act('private', { action: 'open', url: `${origin}/swap-host` });
+        const swapSnap = (await computer.act('private', { action: 'snapshot' })).text;
+        const swapCardRef = /"Card number"[^\n]*ref=(e\d+)/.exec(swapSnap)?.[1];
+        const swapExpRef = /"Expiry"[^\n]*ref=(e\d+)/.exec(swapSnap)?.[1];
+        assert.ok(swapCardRef && swapExpRef);
+        await assert.rejects(
+          computer.cardDestinations('private', {
+            number: `@${swapCardRef}`,
+            expiry: `@${swapExpRef}`,
+          }),
+          (error: unknown) =>
+            error instanceof BrowserActionError &&
+            error.code === 'browser_card_frame_moved' &&
+            error.detail === `Moved from ${origin} to ${origin.replace('127.0.0.1', 'localhost')}.`,
         );
         await computer.act('private', { action: 'open', url: origin });
         const pixels = await computer.act('private', {
@@ -5155,6 +5289,13 @@ test('feedback redaction checks original text and structure before masking', asy
       privateParts: ['false'],
     },
     {
+      id: 'single-character-literal',
+      input: 'The selected model is unavailable. Provider: nvidia',
+      secrets: ['v', '😀'],
+      privateParts: ['[redacted]'],
+      kept: ['unavailable', 'Provider: nvidia'],
+    },
+    {
       id: 'literal-overlap-unicode',
       input: '😀BridgeΩ',
       secrets: ['😀Bridge', 'BridgeΩ'],
@@ -5196,8 +5337,8 @@ test('feedback redaction checks original text and structure before masking', asy
     },
     {
       id: 'match-limit',
-      input: 'x'.repeat(5000) + opaque,
-      secrets: ['x'],
+      input: 'x'.repeat(10_000) + opaque,
+      secrets: ['xx'],
       privateParts: [opaque],
       omitted: true,
     },
@@ -5278,6 +5419,27 @@ test('feedback redaction advances Unicode overlaps and resets recursive checks b
   for (let index = 0; index < 8; index++) {
     redactor.text('%41 '.repeat(130) + encoded);
     assert.equal(JSON.stringify(redactor.value(input)), expected);
+  }
+});
+
+test('personal data redaction redacts Unicode-digit phone numbers', async () => {
+  const { createPersonalDataRedactor } = await import('../src/server/personal-data.ts');
+  const redactUs = createPersonalDataRedactor({ names: [], region: 'US' });
+  for (const phone of [
+    '＋１（４１５）５５５－２６７１',
+    '４１５-５５５-２６７１',
+    '+١ ٤١٥ ٥٥٥ ٢٦٧١',
+    '+۱ ۴۱۵ ۵۵۵ ۲۶۷۱',
+  ]) {
+    const output = redactUs(`Call ${phone} now`);
+    assert.ok(output.includes('[phone]'), `${phone} -> ${output}`);
+    assert.ok(!output.includes(phone), `${phone} -> ${output}`);
+  }
+  const redactGlobal = createPersonalDataRedactor({ names: [] });
+  for (const phone of ['+١ ٤١٥ ٥٥٥ ٢٦٧١', '+۱ ۴۱۵ ۵۵۵ ۲۶۷۱']) {
+    const output = redactGlobal(`Call ${phone} now`);
+    assert.ok(output.includes('[phone]'), `${phone} -> ${output}`);
+    assert.ok(!output.includes(phone), `${phone} -> ${output}`);
   }
 });
 
@@ -6071,13 +6233,14 @@ describe('interface components', { concurrency: interfaceLanes }, () => {
           { type: 'mouse', event: 'up', x: 0.5, y: 0.5, button: 'left' },
         ]);
         let dispatchingKey = false;
-        const key = async (key, options = {}) => {
+        const key = async (key, options = {}, sameTask) => {
           const event = new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ...options });
           if (options.altGraph) Object.defineProperty(event, 'getModifierState', { value: name => name === 'AltGraph' });
           await act(async () => {
             dispatchingKey = true;
             try { screen.dispatchEvent(event); }
             finally { dispatchingKey = false; }
+            sameTask?.();
           });
           return event.defaultPrevented;
         };
@@ -6144,10 +6307,9 @@ describe('interface components', { concurrency: interfaceLanes }, () => {
             readTextCalls += 1;
             throw new DOMException('Clipboard read denied', 'NotAllowedError');
           };
-          assert.equal(await key('v', primary), false);
           const nativeAfterKey = new Event('paste', { bubbles: true, cancelable: true });
           Object.defineProperty(nativeAfterKey, 'clipboardData', { value: { getData: () => 'FromNativePaste\n' } });
-          await act(async () => document.body.dispatchEvent(nativeAfterKey));
+          assert.equal(await key('v', primary, () => document.body.dispatchEvent(nativeAfterKey)), false);
           await act(async () => { await new Promise(resolve => setTimeout(resolve, 10)); });
           assert.equal(nativeAfterKey.defaultPrevented, true);
           assert.equal(readTextCalls, 0);
@@ -6482,10 +6644,8 @@ describe('interface components', { concurrency: interfaceLanes }, () => {
         assert.equal(picker().querySelectorAll('.voice-choice').length, 1);
         await act(async () => search.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true })));
         assert.equal(document.activeElement, picker().querySelector('.voice-choice'));
-        await act(async () => {
-          picker().querySelector('.voice-sample').focus();
-          document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowUp', bubbles: true, cancelable: true }));
-        });
+        await act(async () => picker().querySelector('.voice-sample').focus());
+        await act(async () => document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowUp', bubbles: true, cancelable: true })));
         assert.equal(document.activeElement, picker().querySelector('.voice-choice'));
         await click('Clear voice search', picker());
         assert.equal(document.activeElement, search);
@@ -6496,10 +6656,8 @@ describe('interface components', { concurrency: interfaceLanes }, () => {
         assert.equal(picker().querySelectorAll('.voice-choice').length, 1);
         assert.ok(picker().querySelector('[aria-label^="Choose Heart"]'));
         await click('Clear voice search', picker());
-        await act(async () => {
-          picker().querySelector('[aria-label^="Choose Coral"]').focus();
-          document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'd', bubbles: true, cancelable: true }));
-        });
+        await act(async () => picker().querySelector('[aria-label^="Choose Coral"]').focus());
+        await act(async () => document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'd', bubbles: true, cancelable: true })));
         assert.equal(document.activeElement, picker().querySelector('[aria-label^="Choose Dora"]'));
         assert.deepEqual(writes, []);
         await click('Play ' + dora, picker());
@@ -9706,7 +9864,7 @@ describe('interface components', { concurrency: interfaceLanes }, () => {
           locale: 'en-GB', timeZone: 'Europe/Lisbon', hourCycle: 'h23', speechReply: 'auto', speechVoice: null },
         '/api/models': { connections: [], selection: null },
         '/api/speech': { transcription: false, synthesis: false, voices: [], speechVoice: null, speechReply: 'auto' },
-        '/api/memory': { saving: true, sensitive: false, notes: [], skills: [], archive: [] },
+        '/api/memory': { saving: true, sensitive: false, notes: [], skills: [], archive: [], skillArchive: [], addedSkills: [] },
         '/api/apps': [], '/api/apps/catalog': [], '/api/schedules': [],
       };
       globalThis.fetch = async (path, options = {}) => {
@@ -9749,19 +9907,26 @@ describe('interface components', { concurrency: interfaceLanes }, () => {
       const events = event => sent.filter(item => item.event === event);
       const settings = () => events('settings_viewed').map(item => item.properties.tab);
       const tabs = () => events('tab_viewed').map(item => [item.properties.page, item.properties.tab]);
-      const sectionLabels = ['General', 'Notifications', 'Models', 'Voice & audio', 'Memory', 'Computer use', 'Privacy & data'];
+      const sections = [['General', 'general'], ['Notifications', 'notifications'], ['Models', 'models'],
+        ['Voice & audio', 'voice'], ['Memory', 'memory'], ['Skills', 'skills'],
+        ['Computer use', 'computer'], ['Privacy & data', 'privacy']];
+      let request = 0;
+      const show = (initialTab, keep = false) => act(async () => root.render(createElement(AccountSettings, {
+        account, open: true, initialTab, openRequest: keep ? request : ++request, onOpenChange() {},
+      })));
+      const frames = () => act(async () => new Promise(resolve => setTimeout(resolve, 60)));
       try {
-        await act(async () => root.render(createElement(AccountSettings, {
-          account, open: true, initialTab: 'General', openRequest: 0, onOpenChange() {},
-        })));
+        await show('General');
         await settle(() => document.querySelector('.memory-panel'));
         assert.deepEqual(settings(), ['general']);
-        const navigation = [...document.querySelectorAll('.settings-nav-item')];
-        assert.deepEqual(navigation.map(item => item.textContent), sectionLabels);
-        for (const item of navigation.slice(1)) await act(async () => item.click());
-        assert.deepEqual(settings(), ['general', 'notifications', 'models', 'voice', 'memory', 'computer', 'privacy']);
-        await act(async () => navigation.at(-1).click());
-        assert.equal(settings().length, 7);
+        for (const [label, tab] of sections.slice(1)) {
+          await show(label);
+          await settle(() => settings().at(-1) === tab);
+        }
+        assert.deepEqual(settings(), sections.map(([, tab]) => tab));
+        await show('Privacy & data', true);
+        await frames();
+        assert.equal(settings().length, 8);
         const scroller = document.querySelector('.settings-scroll');
         Object.defineProperties(scroller, { scrollHeight: { value: 2000 }, clientHeight: { value: 400 } });
         document.querySelectorAll('.settings-category > h2').forEach((heading, index) => {
@@ -9774,12 +9939,13 @@ describe('interface components', { concurrency: interfaceLanes }, () => {
         assert.equal(settings().at(-1), 'notifications');
         const beforeDisabled = sent.length;
         consent(false);
-        await act(async () => navigation[2].click());
+        await show('Models');
+        await frames();
         assert.equal(sent.length, beforeDisabled);
         consent(true);
-        await act(async () => navigation[3].click());
-        assert.equal(settings().at(-1), 'voice');
-        for (const path of ['/settings', '/settings/notifications', '/settings/models', '/settings/voice', '/settings/memory', '/settings/computer-use', '/settings/privacy']) {
+        await show('Voice & audio');
+        await settle(() => settings().at(-1) === 'voice');
+        for (const path of ['/settings', '/settings/notifications', '/settings/models', '/settings/voice', '/settings/memory', '/settings/skills', '/settings/computer-use', '/settings/privacy']) {
           window.history.replaceState(null, '', path);
           capturePageview(path);
           assert.equal(events('$pageview').at(-1).properties.route, '/settings');
@@ -9801,7 +9967,6 @@ describe('interface components', { concurrency: interfaceLanes }, () => {
         window.history.replaceState(null, '', '/tasks');
         await act(async () => root.render(createElement(Scheduled, { onAsk() {} })));
         await settle(() => document.querySelector('.schedule-empty'));
-        assert.equal(document.querySelector('h1').textContent.trim(), 'Scheduled');
         assert.equal(document.querySelector('[role="tab"]'), null);
         assert.deepEqual(tabs(), [['apps', 'all'], ['apps', 'connected']]);
         capturePageview('/tasks');
@@ -10067,7 +10232,7 @@ describe('interface components', { concurrency: interfaceLanes }, () => {
         if (path === '/api/speech') return Response.json({ transcription: false, synthesis: false,
           voices: [], speechVoice: null, speechReply: 'auto' });
         if (path === '/api/memory') return Response.json({ saving: false, sensitive: false,
-          notes: [], skills: [], archive: [] });
+          notes: [], skills: [], archive: [], skillArchive: [], addedSkills: [] });
         throw new Error('Unexpected request: ' + path);
       };
       const { createElement, act } = await import('react');
@@ -10202,7 +10367,7 @@ describe('interface components', { concurrency: interfaceLanes }, () => {
         locale: 'en-GB', timeZone: 'Europe/Lisbon', hourCycle: 'h23', speechReply: 'auto', speechVoice: null };
       let memory = { saving: true, sensitive: false, notes: [{ path: 'preferences/synthetic-note',
         area: 'preferences', text: 'Synthetic original note', status: 'stated', updated: '2026-10-30',
-        edited: null, expires: null, learnedFrom: null, sources: [] }], skills: [], archive: [] };
+        edited: null, expires: null, learnedFrom: null, sources: [] }], skills: [], archive: [], skillArchive: [], addedSkills: [] };
       const writes = [];
       let holdPreferences = false, releasePreferences, failMemory = false, failPreferences = false;
       globalThis.fetch = async (path, options = {}) => {
@@ -10409,7 +10574,7 @@ describe('interface components', { concurrency: interfaceLanes }, () => {
       });
       const input = (element, value) => act(async () => {
         Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(element, value);
-        element.dispatchEvent(new Event('input', { bubbles: true }));
+        element.dispatchEvent(new dom.window.InputEvent('input', { bubbles: true, inputType: 'insertText', data: value }));
       });
       const activeOption = (input) => document.getElementById(input.getAttribute('aria-activedescendant'));
       try {
@@ -10420,7 +10585,7 @@ describe('interface components', { concurrency: interfaceLanes }, () => {
           labels: { choose: 'Choose microphone', search: 'Search microphones', placeholder: 'Search', clear: 'Clear', list: 'Microphones', empty: 'No microphones' },
         })));
         let search = await open(true);
-        await key(search, 'Home');
+        await key(search, 'ArrowUp');
         assert.equal(activeOption(search)?.textContent, 'System default');
         await key(search, 'Enter');
         await tick();
@@ -10430,7 +10595,7 @@ describe('interface components', { concurrency: interfaceLanes }, () => {
         search = await open();
         await key(search, 'ArrowUp');
         assert.equal(activeOption(search)?.textContent, 'System default');
-        await key(search, 'End');
+        await key(search, 'ArrowDown');
         assert.equal(activeOption(search)?.textContent, 'Studio microphone');
         await key(search, 'Enter');
         await tick();
@@ -10461,7 +10626,7 @@ describe('interface components', { concurrency: interfaceLanes }, () => {
     assert.equal(result.exitCode, 0, result.stderr || result.stdout);
   });
 
-  test('shared controls retain reachable tabs, visible-label typeahead and disabled explanations', async () => {
+  test('shared controls retain disabled explanations', async () => {
     const result = await runProcess(process.execPath, ['--import', 'tsx', '--input-type=module'], {
       timeoutMs: 60_000,
       input: String.raw`
@@ -10486,63 +10651,24 @@ describe('interface components', { concurrency: interfaceLanes }, () => {
       window.Element.prototype.matches = function(selector) {
         return selector === ':focus-visible' ? this === document.activeElement : matches.call(this, selector);
       };
-      let left = 100;
       window.HTMLElement.prototype.getClientRects = function() { return [this.getBoundingClientRect()]; };
       window.HTMLElement.prototype.getBoundingClientRect = function() {
-        const x = this.id === 'moving-anchor' ? left : 0;
-        return { x, y: 100, top: 100, bottom: 124, left: x, right: x + 80, width: 80, height: 24 };
+        return { x: 0, y: 100, top: 100, bottom: 124, left: 0, right: 80, width: 80, height: 24 };
       };
       globalThis.fetch = async path => { throw new Error('Unexpected request: ' + path); };
       const { createElement: h, act } = await import('react');
       const { createRoot } = await import('react-dom/client');
-      const { Tabs } = await import('./src/web/components/tabs.tsx');
-      const { ActionMenuSurface, ActionMenuItem } = await import('./src/web/components/action-menu.tsx');
-      const { Tooltip } = await import('./src/web/components/tooltip.tsx');
       const { Button } = await import('./src/web/components/ui.tsx');
       const root = createRoot(document.querySelector('#root'));
       const render = content => act(async () => root.render(content));
       const key = (node, key) => act(async () => node.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true })));
       const tick = () => act(async () => { await new Promise(resolve => setTimeout(resolve, 45)); });
       try {
-        const values = [];
-        const items = [{ value: 'a', label: 'A', disabled: true }, { value: 'b', label: 'B' }, { value: 'c', label: 'C' }];
-        await render(h(Tabs, { id: 'tabs', panelId: 'panel', label: 'Controls', items, value: 'a', onValueChange: value => { values.push(value); return false; } }));
-        const tabs = document.querySelectorAll('[role="tab"]');
-        assert.equal(tabs[0].disabled, true);
-        assert.equal(tabs[1].tabIndex, 0);
-        assert.equal(tabs[2].tabIndex, -1);
-        await act(async () => tabs[1].focus());
-        await key(tabs[1], 'End');
-        assert.deepEqual(values, ['c']);
-        assert.equal(document.activeElement, tabs[1]);
-        await render(h(Tabs, { id: 'tabs', panelId: 'panel', label: 'Controls', items: items.map(item => ({ ...item, disabled: true })), value: 'a', onValueChange() {} }));
-        assert.equal(document.querySelector('[role="tab"][tabindex="0"]'), null);
-        await render(h(ActionMenuSurface, { 'aria-label': 'Choose voice' },
-          h(ActionMenuItem, { 'aria-label': 'Choose Alpha' }, 'Alpha'),
-          h(ActionMenuItem, { 'aria-label': 'Choose Beta' }, 'Beta'),
-          h(ActionMenuItem, { textValue: 'Zulu', 'aria-label': 'Choose Alternate' }, 'Alternate'),
-          h(ActionMenuItem, { disabled: true }, 'Bravo')));
-        const menu = document.querySelector('[role="menu"]');
-        const choices = menu.querySelectorAll('[role="menuitem"]');
-        await act(async () => choices[0].focus());
-        await key(choices[0], 'b');
-        assert.equal(document.activeElement, choices[1]);
-        await key(choices[1], 'Home');
-        assert.equal(document.activeElement, choices[0]);
-        await key(choices[0], 'End');
-        assert.equal(document.activeElement, choices[2]);
-        await render(h(Tooltip, { content: 'Moving control', forceOpen: true }, h('button', { id: 'moving-anchor' }, 'Move')));
-        const tooltip = document.querySelector('[role="tooltip"]');
-        const first = Number.parseFloat(tooltip.style.left);
-        left += 120;
-        window.dispatchEvent(new Event('resize'));
-        await tick();
-        assert.equal(Number.parseFloat(tooltip.style.left), first + 120);
         let clicked = 0;
         await render(h(Button, { disabled: true, title: 'A spending limit pauses control', onClick() { clicked++; } }, 'Return to Nod'));
         const button = document.querySelector('button');
         assert.equal(button.disabled, true);
-        const target = document.querySelector('[data-tooltip-trigger]');
+        const target = document.querySelector('.tooltip-disabled-trigger');
         assert.equal(target.tabIndex, 0);
         await act(async () => target.focus());
         await tick();

@@ -133,12 +133,7 @@ export function SignalSetup({
             the device keys there and only reads your Note to Self.
           </p>
           <label className="channel-policy">
-            <Checkbox
-              checked={policy}
-              required
-              disabled={busy}
-              onChange={(event) => setPolicy(event.target.checked)}
-            />
+            <Checkbox checked={policy} required disabled={busy} onCheckedChange={setPolicy} />
             <span>I understand that Signal doesn’t officially support this connection.</span>
           </label>
           <div className="channel-wizard-actions">
