@@ -1401,6 +1401,17 @@ test(
           const leapDay = await create({ cron: '0 0 29 2 *' });
           const yearly = await projection(leapDay.id);
           assert.ok(yearly !== null && yearly > 0 && yearly < dailyUsd / 100);
+          for (const cost of [0.1, 0.2, 3]) {
+            const turnId = (await runNow(await saved(daily.id))).json().turnId as string;
+            await db.pool.query("UPDATE turns SET status='succeeded' WHERE id=$1", [turnId]);
+            await db.pool.query(
+              'INSERT INTO model_usage(id,owner_id,turn_id,cost_usd) VALUES($1,$2,$3,$4)',
+              [randomUUID(), ownerId, turnId, cost],
+            );
+          }
+          const own = (await priced.listSchedules()).find((item) => item.id === daily.id)!;
+          assert.equal(own.runUsd, 0.2);
+          assert.ok(Math.abs(own.monthlyUsd! / own.runUsd! - 30) < 0.01);
         },
       );
       await t.test(
@@ -2964,6 +2975,8 @@ test('scheduled controls reconcile pause and delete after a client timeout', asy
     CustomEvent: dom.window.CustomEvent,
     MutationObserver: dom.window.MutationObserver,
     getComputedStyle: dom.window.getComputedStyle.bind(dom.window),
+    requestAnimationFrame: dom.window.requestAnimationFrame.bind(dom.window),
+    cancelAnimationFrame: dom.window.cancelAnimationFrame.bind(dom.window),
     IS_REACT_ACT_ENVIRONMENT: true,
   };
   const originals = new Map(
@@ -2996,6 +3009,7 @@ test('scheduled controls reconcile pause and delete after a client timeout', asy
     watch: null,
     model: null,
     monthlyUsd: null,
+    runUsd: null,
   };
   let current: Schedule | null = schedule;
   const mutations: string[] = [];
@@ -3397,6 +3411,7 @@ test('waiting scheduled runs open their pending question without starting anothe
     baselineObservation: null,
     watch: null,
     monthlyUsd: null,
+    runUsd: null,
     model: null,
   };
   const historyPath = `/api/schedule-runs?scheduleId=${schedule.id}&limit=10`;
@@ -3702,7 +3717,7 @@ test(
       await admin.end();
     });
     await pool.query(`CREATE TABLE messages(id uuid PRIMARY KEY,owner_id text,thread_id uuid,turn_id uuid,role text,text text,
-        attachments jsonb NOT NULL DEFAULT '[]',approval_answer text,suggestions jsonb,created_at timestamptz);
+        attachments jsonb NOT NULL DEFAULT '[]',approval_answer text,suggestions jsonb,bot_id uuid,created_at timestamptz);
       CREATE TABLE turns(id uuid PRIMARY KEY,owner_id text,message_id uuid,withdrawn boolean NOT NULL DEFAULT false);
       CREATE TABLE approvals(owner_id text,source_message_id uuid,action text);
       CREATE TABLE preferences(owner_id text,time_zone text);
@@ -3837,6 +3852,147 @@ test(
   },
 );
 
+test(
+  'a new Nod offers themes only from its owner’s eligible messages, never sensitive ones, before the owner writes',
+  { skip: !process.env.TEST_DATABASE_URL },
+  async (t) => {
+    const schema = `test_bot_themes_${randomUUID().replaceAll('-', '').slice(0, 16)}`;
+    const admin = new pg.Pool({ connectionString: process.env.TEST_DATABASE_URL });
+    await admin.query(`CREATE SCHEMA ${schema}`);
+    const url = new URL(process.env.TEST_DATABASE_URL!);
+    url.searchParams.set('options', `-c search_path=${schema}`);
+    const pool = new pg.Pool({ connectionString: url.href });
+    t.after(async () => {
+      await pool.end();
+      await admin.query(`DROP SCHEMA ${schema} CASCADE`);
+      await admin.end();
+    });
+    await pool.query(`CREATE TABLE threads(id uuid PRIMARY KEY,owner_id text,archived_at timestamptz);
+      CREATE TABLE messages(id uuid PRIMARY KEY,owner_id text,thread_id uuid,turn_id uuid,role text,text text,
+        attachments jsonb NOT NULL DEFAULT '[]',approval_answer text,suggestions jsonb,bot_id uuid,created_at timestamptz);
+      CREATE TABLE turns(id uuid PRIMARY KEY,owner_id text,message_id uuid,withdrawn boolean NOT NULL DEFAULT false);
+      CREATE TABLE approvals(owner_id text,source_message_id uuid,action text);
+      CREATE TABLE preferences(owner_id text,time_zone text);
+      CREATE TABLE bots(id uuid PRIMARY KEY,owner_id text,name text,job text,archived_at timestamptz);`);
+    const thread = randomUUID();
+    await pool.query('INSERT INTO threads VALUES($1,$2,NULL)', [thread, 'owner-a']);
+    const say = async (
+      owner: string,
+      role: string,
+      text: string,
+      minutes: number,
+      bot?: string,
+    ) => {
+      const id = randomUUID();
+      await pool.query(
+        `INSERT INTO messages(id,owner_id,thread_id,role,text,bot_id,created_at)
+         VALUES($1,$2,$3,$4,$5,$6,now()-make_interval(mins=>$7))`,
+        [id, owner, thread, role, text, bot ?? null, minutes],
+      );
+      return id;
+    };
+    const [penny, nova, quill, archived] = [randomUUID(), randomUUID(), randomUUID(), randomUUID()];
+    await pool.query(
+      `INSERT INTO bots VALUES($1,'owner-a','Penny','Track my bills',NULL),($2,'owner-a','Nova','',NULL),
+       ($3,'owner-a','Quill','',NULL),($4,'owner-a','Archived','',NULL),($5,'owner-b','Other','Other synthetic job',NULL)`,
+      [penny, nova, quill, archived, randomUUID()],
+    );
+    await say('owner-a', 'user', 'I run a synthetic gym on weekends.', 90);
+    await say('owner-a', 'user', 'Fresh synthetic message.', 1);
+    await say('owner-b', 'user', 'Other owner synthetic detail.', 40);
+    const greeting = await say('owner-a', 'assistant', 'Hi, I’m Nova.', 0, nova);
+    await say('owner-a', 'assistant', 'Hi, I’m Quill.', 0, quill);
+    await say('owner-a', 'user', 'Watch my synthetic flights', 0, quill);
+    const archivedGreeting = await say('owner-a', 'assistant', 'Hi, I’m Archived.', 0, archived);
+    const inputs: unknown[] = [];
+    let memory = { enabled: false, sensitive: false };
+    let allowed = false;
+    const shutdown = new AbortController();
+    const { createBotThemes } = await import('../src/server/bot-themes.ts');
+    const themes = createBotThemes({
+      pool,
+      ownerId: 'owner-a',
+      curator: {
+        id: 'fixture',
+        configured: true,
+        async curate({ task, input, automatic }, signal) {
+          assert.equal(task, 'ideas');
+          assert.equal(automatic, true);
+          assert.equal(signal, shutdown.signal);
+          inputs.push(input);
+          if (inputs.length === 1)
+            await pool.query('UPDATE bots SET name=$2 WHERE id=$1', [nova, 'Nova Two']);
+          else await pool.query('UPDATE threads SET archived_at=now() WHERE id=$1', [thread]);
+          return {
+            themes: [
+              { title: 'Help me run the gym', sensitive: false },
+              { title: 'Help me with my synthetic therapy', sensitive: true },
+              { title: 'Help me run the gym.', sensitive: false },
+            ],
+          };
+        },
+      },
+      memory: async () => memory,
+      limitReached: async () => false,
+      allowed: async () => allowed,
+      signal: shutdown.signal,
+      run: (work) => work(),
+    });
+    await themes.offer(nova);
+    assert.deepEqual(inputs, []);
+    allowed = true;
+    await themes.offer(nova);
+    assert.deepEqual(inputs, []);
+    memory = { enabled: true, sensitive: false };
+    await themes.offer(nova);
+    await themes.offer(quill);
+    assert.equal(inputs.length, 1);
+    assert.deepEqual(inputs[0], {
+      messages: ['I run a synthetic gym on weekends.'],
+      helpers: [
+        { name: 'Penny', job: 'Track my bills' },
+        { name: 'Quill', job: '' },
+        { name: 'Archived', job: '' },
+      ],
+    });
+    await themes.offer(archived);
+    assert.equal(inputs.length, 2);
+    assert.equal(
+      (
+        await pool.query('SELECT 1 FROM messages WHERE id=$1 AND suggestions IS NOT NULL', [
+          archivedGreeting,
+        ])
+      ).rowCount,
+      0,
+    );
+    shutdown.abort();
+    await themes.offer(archived);
+    assert.equal(inputs.length, 2);
+    const offered = (
+      await pool.query('SELECT bot_id,text,suggestions FROM messages WHERE suggestions IS NOT NULL')
+    ).rows;
+    assert.equal(offered.length, 1);
+    assert.equal(offered[0].bot_id, nova);
+    assert.match(offered[0].text, /^Hi, I’m Nova Two\./);
+    assert.equal(offered[0].suggestions.intro, offered[0].text);
+    assert.deepEqual(
+      offered[0].suggestions.tasks.map(({ title, origin }: { title: string; origin: string }) => [
+        title,
+        origin,
+      ]),
+      [['Help me run the gym', 'helper']],
+    );
+    assert.equal(
+      (
+        await pool.query('SELECT 1 FROM messages WHERE id=$1 AND suggestions IS NOT NULL', [
+          greeting,
+        ])
+      ).rowCount,
+      1,
+    );
+  },
+);
+
 test('a pause in the engine resets how long it has been awake', async (t) => {
   t.mock.timers.enable({ apis: ['setInterval', 'Date'], now: Date.parse('2035-10-26T12:00:00Z') });
   const { awakeMs } = (await import(
@@ -3911,7 +4067,7 @@ test(
       CREATE TABLE turns (
         id uuid PRIMARY KEY, owner_id text NOT NULL, thread_id uuid NOT NULL REFERENCES threads(id),
         session_id uuid NOT NULL, parent_turn_id uuid REFERENCES turns(id), message_id uuid,
-        task_id uuid, task_revision integer, source text NOT NULL, source_id text,
+        bot_id uuid, task_id uuid, task_revision integer, source text NOT NULL, source_id text,
         channel text NOT NULL DEFAULT 'web', channel_source_id text, prompt text NOT NULL DEFAULT '',
         status text NOT NULL DEFAULT 'queued', waiting_reason text, error text, proactive boolean NOT NULL DEFAULT false,
         background boolean NOT NULL DEFAULT false, automatic boolean NOT NULL DEFAULT false,
@@ -3922,6 +4078,10 @@ test(
       );
       CREATE UNIQUE INDEX turns_owner_source ON turns(owner_id,source_id) WHERE source_id IS NOT NULL;
       CREATE UNIQUE INDEX turns_proactive_queued ON turns(owner_id,thread_id) WHERE proactive AND source='event' AND status='queued';
+      CREATE TABLE turn_events (
+        id uuid PRIMARY KEY, turn_id uuid NOT NULL REFERENCES turns(id), type text NOT NULL,
+        summary text NOT NULL, detail text, created_at timestamptz NOT NULL DEFAULT now()
+      );
       CREATE TABLE messages (
         id uuid PRIMARY KEY, owner_id text NOT NULL, thread_id uuid NOT NULL REFERENCES threads(id),
         turn_id uuid REFERENCES turns(id), reply_to_message_id uuid REFERENCES messages(id),
@@ -4016,6 +4176,54 @@ test(
       singlePool,
     )) as Schedule;
     assert.equal(updated.title, 'Synthetic Tuesday check');
+
+    const botId = randomUUID();
+    const botTurnId = randomUUID();
+    await singlePool.query(
+      "INSERT INTO turns(id,owner_id,thread_id,session_id,bot_id,source,prompt,status) VALUES($1,$2,$3,$1,$4,'user','Create bot schedule','running')",
+      [botTurnId, ownerId, threadId, botId],
+    );
+    const botArgs = {
+      title: 'Synthetic bot check',
+      prompt: 'Check synthetic bot inbox.',
+      kind: 'recurring',
+      cron: '0 10 * * 1',
+      timeZone: 'UTC',
+    };
+    const botChange = await personal.prepareScheduleChange('schedule_create', botArgs);
+    const botSchedule = (await transaction(
+      (client) =>
+        personal.manage(
+          'schedule_create',
+          botArgs,
+          {
+            sourceMessageId: null,
+            turnId: botTurnId,
+            instructionChange: { ...botChange, evidence: { messages: [] } },
+          },
+          { client },
+        ),
+      singlePool,
+    )) as Schedule;
+    assert.equal(botSchedule.botId, botId);
+    const mainSchedules = (await personal.manage(
+      'schedule_list',
+      {},
+      { sourceMessageId: msgId, turnId },
+    )) as Schedule[];
+    const botSchedules = (await personal.manage(
+      'schedule_list',
+      {},
+      { sourceMessageId: null, turnId: botTurnId },
+    )) as Schedule[];
+    assert.deepEqual(
+      mainSchedules.map((item) => item.id),
+      [created.id],
+    );
+    assert.deepEqual(
+      botSchedules.map((item) => item.id),
+      [botSchedule.id],
+    );
 
     await transaction(
       (client) =>

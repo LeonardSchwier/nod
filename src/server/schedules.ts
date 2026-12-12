@@ -102,13 +102,14 @@ const createSchema = timingSchema
   .extend({
     title: z.string().trim().min(1),
     prompt: z.string().trim().min(1),
+    botId: z.uuid().optional(),
     baselineObservation: verifiedObservationSchema.optional(),
     watch: watchSchema.optional(),
     model: modelSelectionInput.optional(),
   })
   .strict();
 const updateSchema = createSchema
-  .omit({ kind: true, watch: true, model: true })
+  .omit({ kind: true, watch: true, model: true, botId: true })
   .partial()
   .extend({
     kind: z.enum(['once', 'recurring']).optional(),
@@ -125,7 +126,7 @@ const historySchema = z
   })
   .strict();
 const columns =
-  'id,title,prompt,kind,cron,run_at AS "runAt",time_zone AS "timeZone",enabled,revision,next_run_at AS "nextRun",job_id AS "jobId",authority,baseline_observation AS "baselineObservation",watch,watch_marker AS "watchMarker",model,default_key AS "defaultKey"';
+  'id,title,prompt,kind,cron,run_at AS "runAt",time_zone AS "timeZone",enabled,revision,next_run_at AS "nextRun",job_id AS "jobId",authority,baseline_observation AS "baselineObservation",watch,watch_marker AS "watchMarker",model,default_key AS "defaultKey",bot_id AS "botId"';
 
 export interface ScheduleDependencies {
   analytics?: CaptureAnalytics;
@@ -182,6 +183,7 @@ type WorkPrice = {
 
 interface ScheduleRow {
   id: string;
+  botId: string | null;
   title: string;
   prompt: string;
   kind: 'once' | 'recurring';
@@ -473,8 +475,9 @@ export function createSchedules(dependencies: ScheduleDependencies) {
       {
         sourceId: `schedule:${row.id}:${jobId}`,
         source: 'schedule',
-        channel: (await dependencies.ownerChannel?.(client)) ?? 'web',
+        channel: row.botId ? 'web' : ((await dependencies.ownerChannel?.(client)) ?? 'web'),
         background: true,
+        botId: row.botId,
         client,
       },
     );
@@ -744,6 +747,7 @@ export function createSchedules(dependencies: ScheduleDependencies) {
       ALTER TABLE schedule_runs DROP CONSTRAINT IF EXISTS schedule_runs_schedule_id_schedule_revision_scheduled_for_key;
       ALTER TABLE schedules ADD COLUMN IF NOT EXISTS baseline_observation jsonb;
       ALTER TABLE schedules ADD COLUMN IF NOT EXISTS authority jsonb;
+      ALTER TABLE schedules ADD COLUMN IF NOT EXISTS bot_id uuid;
       ALTER TABLE schedule_runs ADD COLUMN IF NOT EXISTS authority jsonb;
       UPDATE schedules s SET authority=jsonb_build_object('messages',jsonb_build_array(jsonb_build_object(
         'id',to_jsonb(s)->'authority_source_message_id',
@@ -926,7 +930,7 @@ export function createSchedules(dependencies: ScheduleDependencies) {
 
   async function monthlyCosts(rows: ScheduleRow[], turnId?: string, shared?: Pick<Pool, 'query'>) {
     const recurring = rows.filter((row) => row.kind === 'recurring' && row.enabled && row.cron);
-    const monthly = new Map<string, number>();
+    const monthly = new Map<string, { monthlyUsd: number; runUsd: number }>();
     if (!recurring.length || !dependencies.sessionCosts) return monthly;
     const connection = shared ?? pool;
     const runs = (
@@ -980,12 +984,7 @@ export function createSchedules(dependencies: ScheduleDependencies) {
         return hasPrice(cost) ? [{ cost, work: sample.work }] : [];
       });
       const work = priced.filter((sample) => sample.work);
-      const samples = (work.length ? work : priced)
-        .map((sample) => sample.cost)
-        .sort((a, b) => a - b);
-      if (!samples.length) return [];
-      const middle = Math.floor(samples.length / 2);
-      return [(samples[middle]! + samples[Math.ceil(samples.length / 2) - 1]!) / 2];
+      return (work.length ? work : priced).map((sample) => sample.cost);
     };
     const from = now();
     const month = 30 * 86_400_000;
@@ -1032,14 +1031,22 @@ export function createSchedules(dependencies: ScheduleDependencies) {
       if (!priced.some((cost) => cost > 0)) continue;
       const count = runsPerMonth(row);
       if (count === null) continue;
-      monthly.set(row.id, (priced.reduce((sum, cost) => sum + cost, 0) / priced.length) * count);
+      const sorted = priced.toSorted((a, b) => a - b);
+      const runUsd =
+        (sorted[Math.floor(sorted.length / 2)]! + sorted[Math.ceil(sorted.length / 2) - 1]!) / 2;
+      monthly.set(row.id, { monthlyUsd: runUsd * count, runUsd });
     }
     return monthly;
   }
 
+  const estimate = (cost: { monthlyUsd: number; runUsd: number } | undefined) => ({
+    monthlyUsd: cost?.monthlyUsd ?? null,
+    runUsd: cost?.runUsd ?? null,
+  });
+
   async function value(
     row: ScheduleRow,
-    monthly?: Map<string, number>,
+    monthly?: Awaited<ReturnType<typeof monthlyCosts>>,
     turnId?: string,
     shared?: Pick<Pool, 'query'>,
   ): Promise<Schedule> {
@@ -1060,7 +1067,8 @@ export function createSchedules(dependencies: ScheduleDependencies) {
       baselineObservation: row.baselineObservation,
       watch: row.watch,
       model: row.model,
-      monthlyUsd: (monthly ?? (await monthlyCosts([row], turnId, connection))).get(row.id) ?? null,
+      ...estimate((monthly ?? (await monthlyCosts([row], turnId, connection))).get(row.id)),
+      botId: row.botId,
     };
   }
 
@@ -1137,8 +1145,9 @@ export function createSchedules(dependencies: ScheduleDependencies) {
       activeRun: activeRuns.get(row.id) ?? null,
       baselineObservation: row.baselineObservation,
       watch: row.watch,
+      botId: row.botId,
       model: row.model,
-      monthlyUsd: monthly.get(row.id) ?? null,
+      ...estimate(monthly.get(row.id)),
     }));
   }
 
@@ -1213,6 +1222,7 @@ export function createSchedules(dependencies: ScheduleDependencies) {
     const input = updateSchema.parse(raw);
     if (!Object.keys(input).length) throw invalid('Choose a schedule detail to update.');
     const previous = await read(id, client);
+    if (previous.botId) await activeBotName(client ?? pool, previous.botId);
     assertRevision(previous, expectedRevision);
     updateValue(previous, input);
     return input;
@@ -1259,6 +1269,18 @@ export function createSchedules(dependencies: ScheduleDependencies) {
     );
   }
 
+  async function activeBotName(client: Pick<Pool, 'query'>, id: string) {
+    const row = (
+      await client.query<{ name: string }>(
+        'SELECT name FROM bots WHERE id=$1 AND owner_id=$2 AND archived_at IS NULL',
+        [id, ownerId],
+      )
+    ).rows[0];
+    if (!row)
+      throw Object.assign(invalid('Choose an active bot for this schedule.'), { notRun: true });
+    return row.name;
+  }
+
   function definition(row: {
     title: string;
     prompt: string;
@@ -1268,6 +1290,7 @@ export function createSchedules(dependencies: ScheduleDependencies) {
     runAt?: Date | string | null;
     enabled?: boolean;
     watch?: string[] | null;
+    botId?: string | null;
   }): Record<string, unknown> {
     return {
       title: row.title,
@@ -1278,13 +1301,22 @@ export function createSchedules(dependencies: ScheduleDependencies) {
       timeZone: row.timeZone,
       enabled: row.enabled ?? true,
       watch: row.watch ?? null,
+      ...(row.botId ? { botId: row.botId } : {}),
     };
   }
 
   async function prepareChange(action: string, args: Record<string, unknown>) {
     if (action === 'schedule_create') {
       const input = validateCreate(args);
-      return { input, before: null, changes: input, after: definition(input) };
+      const botName = input.botId ? await activeBotName(pool, input.botId) : undefined;
+      return {
+        input,
+        before: null,
+        changes: input,
+        after: definition(input),
+        revision: undefined as number | undefined,
+        ...(botName ? { botName } : {}),
+      };
     }
     const { id, ...fields } = args;
     const input =
@@ -1292,6 +1324,7 @@ export function createSchedules(dependencies: ScheduleDependencies) {
         ? { enabled: false }
         : updateSchema.parse(fields);
     const previous = await read(z.uuid().parse(id));
+    const botName = previous.botId ? await activeBotName(pool, previous.botId) : undefined;
     return {
       input:
         action === 'schedule_pause' || action === 'schedule_cancel'
@@ -1302,6 +1335,7 @@ export function createSchedules(dependencies: ScheduleDependencies) {
       changes: input,
       after: definition(updateValue(previous, input)),
       revision: previous.revision,
+      ...(botName ? { botName } : {}),
     };
   }
 
@@ -1321,13 +1355,18 @@ export function createSchedules(dependencies: ScheduleDependencies) {
       );
   }
 
-  async function duplicate(client: PoolClient, input: ReturnType<typeof validateCreate>) {
+  async function duplicate(
+    client: PoolClient,
+    input: ReturnType<typeof validateCreate>,
+    turnId: string | null,
+  ) {
     await lockKey(client, `schedules:${ownerId}`);
     return (
       await client.query<ScheduleRow>(
         `SELECT ${columns} FROM schedules WHERE owner_id=$1 AND enabled AND kind=$2
            AND cron IS NOT DISTINCT FROM $3 AND run_at IS NOT DISTINCT FROM $4::timestamptz AND time_zone=$5
            AND watch IS NOT DISTINCT FROM $8::jsonb
+           AND bot_id IS NOT DISTINCT FROM COALESCE($10::uuid, (SELECT u.bot_id FROM turns u WHERE u.id=$9::uuid AND u.owner_id=$1))
            AND (lower(btrim(title))=lower(btrim($6)) OR prompt=$7) ORDER BY created_at LIMIT 1`,
         [
           ownerId,
@@ -1338,6 +1377,8 @@ export function createSchedules(dependencies: ScheduleDependencies) {
           input.title,
           input.prompt,
           input.watch ? JSON.stringify(input.watch) : null,
+          turnId,
+          input.botId ?? null,
         ],
       )
     ).rows[0];
@@ -1354,6 +1395,7 @@ export function createSchedules(dependencies: ScheduleDependencies) {
     const created = await transaction(async (client) => {
       await sourceProvenance(client, provenance);
       assertChange(provenance, input);
+      if (input.botId) await activeBotName(client, input.botId);
       const authorized = await authority(client, input, provenance);
       const key =
         planned ??
@@ -1361,7 +1403,7 @@ export function createSchedules(dependencies: ScheduleDependencies) {
         (await answersFirstBrief(client, authorized))
           ? 'morning-brief'
           : null);
-      const existing = provenance && (await duplicate(client, input));
+      const existing = provenance && (await duplicate(client, input, provenance.turnId ?? null));
       if (existing) {
         const updated = input.model
           ? (
@@ -1376,8 +1418,9 @@ export function createSchedules(dependencies: ScheduleDependencies) {
       }
       const saved = (
         await client.query<ScheduleRow>(
-          `INSERT INTO schedules(id,owner_id,title,prompt,kind,cron,run_at,time_zone,authority,baseline_observation,watch,model,default_key)
-           VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) RETURNING ${columns}`,
+          `INSERT INTO schedules(id,owner_id,title,prompt,kind,cron,run_at,time_zone,authority,baseline_observation,watch,model,default_key,bot_id)
+           VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,
+             COALESCE($15::uuid, (SELECT u.bot_id FROM turns u WHERE u.id=$14::uuid AND u.owner_id=$2))) RETURNING ${columns}`,
           [
             randomUUID(),
             ownerId,
@@ -1394,6 +1437,8 @@ export function createSchedules(dependencies: ScheduleDependencies) {
             input.watch ? JSON.stringify(input.watch) : null,
             input.model ? JSON.stringify(input.model) : null,
             key,
+            provenance?.turnId ?? null,
+            input.botId ?? null,
           ],
         )
       ).rows[0]!;
@@ -1482,6 +1527,7 @@ export function createSchedules(dependencies: ScheduleDependencies) {
         )
       ).rows[0];
       if (!previous) throw Object.assign(new Error('Schedule not found.'), { statusCode: 404 });
+      if (previous.botId) await activeBotName(client, previous.botId);
       assertRevision(previous, provenance?.expectedRevision ?? expectedRevision);
       if (!previous.enabled && input.enabled === false && Object.keys(input).length === 1)
         return previous;

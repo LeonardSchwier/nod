@@ -1,5 +1,7 @@
 import { Tooltip } from './tooltip';
-import { lazy, Suspense, useEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { lazy, Suspense, useEffect, useRef, useSyncExternalStore } from 'react';
+import { Toggle } from '@base-ui/react/toggle';
+import { Toolbar } from '@base-ui/react/toolbar';
 import { Flag, Gamepad2, Heart, Leaf, Lightbulb, Plane, Plus, Smile, Utensils } from './icons';
 import { reactionEmoji } from '../../shared/emoji';
 import { reactionName } from '../lib/reactions';
@@ -8,7 +10,7 @@ import { currentTheme, subscribeTheme } from '../lib/theme';
 
 const commonReactions = ['👍', '❤️', '😂', '🎉', '😮', '🙏'];
 
-const EmojiCatalog = lazy(async () => {
+export const EmojiCatalog = lazy(async () => {
   const { default: Picker, Categories, EmojiStyle, Theme } = await import('emoji-picker-react');
   const EmojiPicker = (Picker as typeof Picker & { default?: typeof Picker }).default ?? Picker;
   const categoryIcons = {
@@ -22,7 +24,15 @@ const EmojiCatalog = lazy(async () => {
     [Categories.FLAGS]: <Flag size={18} aria-hidden="true" />,
   };
   return {
-    default: function Catalog({ onSelect }: { onSelect(emoji: string, name: string): void }) {
+    default: function Catalog({
+      onSelect,
+      autoFocus = true,
+      skinTones = true,
+    }: {
+      onSelect(emoji: string, name: string): void;
+      autoFocus?: boolean;
+      skinTones?: boolean;
+    }) {
       const theme = useSyncExternalStore(subscribeTheme, currentTheme, () => 'light');
       return (
         <EmojiPicker
@@ -31,7 +41,8 @@ const EmojiCatalog = lazy(async () => {
           width="100%"
           height="100%"
           categoryIcons={categoryIcons}
-          autoFocusSearch
+          autoFocusSearch={autoFocus}
+          skinTonesDisabled={!skinTones}
           searchPlaceholder="Search emoji"
           previewConfig={{ showPreview: false }}
           categories={[
@@ -56,24 +67,28 @@ const EmojiCatalog = lazy(async () => {
 
 export default function ReactionPicker({
   expanded,
+  keyboard,
   selected,
   onExpand,
   onSelect,
 }: {
   expanded: boolean;
+  keyboard: boolean;
   selected: string | null;
   onExpand(): void;
   onSelect(emoji: string, name: string): void;
 }) {
   const strip = useRef<HTMLDivElement>(null);
-  const initial = Math.max(0, commonReactions.indexOf(reactionEmoji(selected ?? '')));
-  const [active, setActive] = useState(initial);
   useEffect(() => {
-    if (!expanded)
-      strip.current
-        ?.querySelector<HTMLButtonElement>('[tabindex="0"]')
-        ?.focus({ preventScroll: true });
-  }, [expanded]);
+    if (expanded) return;
+    const frame = requestAnimationFrame(() =>
+      (
+        strip.current?.querySelector<HTMLButtonElement>('[data-pressed]') ??
+        strip.current?.querySelector<HTMLButtonElement>('button')
+      )?.focus({ preventScroll: true, focusVisible: keyboard }),
+    );
+    return () => cancelAnimationFrame(frame);
+  }, [expanded, keyboard]);
   if (expanded)
     return (
       <Suspense fallback={<Loading label="Loading emoji…" />}>
@@ -81,60 +96,23 @@ export default function ReactionPicker({
       </Suspense>
     );
   return (
-    <div
-      className="chat-reaction-strip"
-      role="toolbar"
-      aria-label="Quick reactions"
-      ref={strip}
-      onKeyDown={(event) => {
-        if (
-          !['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key) ||
-          event.defaultPrevented ||
-          event.nativeEvent.isComposing ||
-          event.altKey ||
-          event.ctrlKey ||
-          event.metaKey ||
-          event.shiftKey
-        )
-          return;
-        event.preventDefault();
-        const buttons = Array.from(event.currentTarget.querySelectorAll('button'));
-        const next =
-          event.key === 'Home'
-            ? 0
-            : event.key === 'End'
-              ? buttons.length - 1
-              : (active + (event.key === 'ArrowLeft' ? -1 : 1) + buttons.length) % buttons.length;
-        setActive(next);
-        buttons[next]?.focus({ preventScroll: true });
-      }}
-    >
-      {commonReactions.map((emoji, index) => (
+    <Toolbar.Root className="chat-reaction-strip" aria-label="Quick reactions" ref={strip}>
+      {commonReactions.map((emoji) => (
         <Tooltip key={emoji} content={reactionName(emoji)}>
-          <button
-            type="button"
+          <Toolbar.Button
+            render={<Toggle pressed={reactionEmoji(selected ?? '') === emoji} />}
             aria-label={reactionName(emoji)}
-            aria-pressed={reactionEmoji(selected ?? '') === emoji}
-            tabIndex={active === index ? 0 : -1}
-            onFocus={() => setActive(index)}
             onClick={() => onSelect(emoji, reactionName(emoji))}
           >
             <span aria-hidden="true">{emoji}</span>
-          </button>
+          </Toolbar.Button>
         </Tooltip>
       ))}
       <Tooltip content="More emoji">
-        <button
-          type="button"
-          className="chat-reaction-more"
-          aria-label="More emoji"
-          tabIndex={active === commonReactions.length ? 0 : -1}
-          onFocus={() => setActive(commonReactions.length)}
-          onClick={onExpand}
-        >
+        <Toolbar.Button className="chat-reaction-more" aria-label="More emoji" onClick={onExpand}>
           <Plus size={19} aria-hidden="true" />
-        </button>
+        </Toolbar.Button>
       </Tooltip>
-    </div>
+    </Toolbar.Root>
   );
 }

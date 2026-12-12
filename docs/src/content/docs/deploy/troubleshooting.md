@@ -45,9 +45,9 @@ Another program uses port `4310`. Set another `PORT` in `.env` and [apply the co
 
 ### This host is not permitted.
 
-When `NOD_PUBLIC_URL` is set, Nod answers only at that address. The Docker setup always sets it (by default to `http://localhost:4310`). A request for any other host gets this error. That includes `127.0.0.1`, `localhost` after you set an HTTPS address, and a reverse proxy that changes the `Host` header. Without `NOD_PUBLIC_URL`, Nod answers only at `localhost`, `127.0.0.1` and `[::1]` on its own port.
+When `NOD_PUBLIC_URL` is set to an HTTPS or remote address, Nod answers only at that exact host. A request for any other host gets this error, including `127.0.0.1`, `localhost`, or a reverse proxy that changes the `Host` header. When `NOD_PUBLIC_URL` is an HTTP loopback origin (such as the Docker default `http://localhost:4310`) or is unset, Nod accepts `localhost`, `127.0.0.1` and `[::1]` on that port.
 
-Open Nod at that exact address, and make sure a reverse proxy passes the public `Host` header through unchanged. To use another address, change `NOD_PUBLIC_URL` and [apply the configuration](/deploy/configuration/#apply-configuration-changes). Nod accepts one address at a time.
+Open Nod at the configured address, and make sure a reverse proxy passes the public `Host` header through unchanged. To use another address, change `NOD_PUBLIC_URL` and [apply the configuration](/deploy/configuration/#apply-configuration-changes). Nod accepts one remote address at a time.
 
 ### You lost the access link
 
@@ -60,6 +60,16 @@ For a local source install without `NOD_AUTH_TOKEN`, Nod prints a link with `#ac
 A local Linux desktop assistant requires hardware virtualization and access to `/dev/kvm`. Check that virtualization is enabled in your firmware and that your Linux account can use KVM. On distributions with a `kvm` group, your account must belong to it. Sign out and back in after a group change, then reopen Nod. Nod does not use software emulation as a fallback.
 
 If an older build reported `copy_file_range failed: invalid argument`, install the latest Nod bundle and retry. Nod now uses normal reads and writes to copy its first guest image. It verifies the complete copy before Lima can use it. An older empty disk is replaced only after Nod checks that every byte is zero and stops the computer. Disks with other data are kept.
+
+### Nod's private computer did not finish booting
+
+On a Mac or Linux, this error (`NOD_COMPUTER_BOOT_STALLED`) means the computer started but its system did not answer within 3 minutes. Nod stops the computer. Select **Try again**. A computer that finished setup keeps its disk. An unfinished first setup is replaced on the next attempt, as described in [Setup fails or stops partway](#setup-fails-or-stops-partway).
+
+The same steps apply when the computer boots but its container engine is not ready within 5 minutes, or does not answer within a minute after the computer starts (`NOD_COMPUTER_DOCKER_UNAVAILABLE`). A computer that stopped uncleanly can leave the engine failed. Nod restarts a failed engine inside the computer while it starts, so you only see this error when that did not help. A damaged disk can also leave the engine's image storage unreadable.
+
+If the same error returns, the computer's disk may be damaged, for example after the computer stopped while it was still running. Select **Show startup log**, then [report a bug](#report-a-bug-with-a-diagnostic-report) and paste the lines around the error into your description. The diagnostic report itself doesn't include log text.
+
+To set up a new private computer, select **Reset private computer…** and confirm. This permanently deletes your workspace files, the tools Nod installed there and the browser profiles in Nod's browser, including the sites you signed in to. Your conversations, memory, settings and connected apps stay. Nod offers the reset only after your saved data has moved out of the private computer. If you want to keep the workspace files, [report a bug](#report-a-bug-with-a-diagnostic-report) with the startup log before you reset.
 
 ### Linux cannot save or unlock keys
 
@@ -151,9 +161,11 @@ Nod versions before 0.7.0 on Windows can't install their own updates. Quit Nod f
 
 Nod needs WSL 2 only for its workspace and browser. Chat, apps, memory and schedules work without it. Nod says it could not start WSL 2 when WSL is missing, when Windows has not turned on its virtual machine feature, or when WSL needs an update. The message ends with the error from Windows, in your language.
 
-When WSL is missing, Nod starts installing it once after setup. Approve the administrator request, then restart the PC. If you declined or the install failed, select **Install WSL** in Nod's notice. This installs or updates WSL and turns on the features it needs. A device policy can block WSL installation. If the Windows error says virtualization is turned off, turn it on in your PC's firmware settings first.
+When WSL is missing, Nod starts installing it once after setup. Approve the administrator request, then restart the PC. If you declined the administrator request or the install failed, Nod's notice says so, shows the Windows exit code of a failed install, and offers **Install WSL** to try again. If it fails again, run `wsl.exe --install` in Windows, then restart the PC. This installs or updates WSL and turns on the features it needs. A device policy can block WSL installation. If the Windows error says virtualization is turned off, turn it on in your PC's firmware settings first.
 
-A recognized WSL location conflict, access error, or import error keeps its specific cause. These errors do not offer **Install WSL**.
+A recognized WSL location conflict, access error, import error or timeout keeps its specific cause. These errors do not offer **Install WSL**. After a timeout, such as `ERROR_TIMEOUT` or `WSAETIMEDOUT`, select **Try again**. If it keeps timing out, restart the PC. If WSL reports `Wsl/CallMsi/E_ACCESSDENIED`, Windows denied access while WSL was installing or updating itself. A device policy or missing administrator rights can cause this. Run `wsl.exe --update` in a terminal opened as administrator, or ask whoever manages the PC. Then select **Try again**.
+
+If an install finished and the PC restarted, but Windows still reports `HCS_E_HYPERV_NOT_INSTALLED`, installing WSL again won't help. Nod stops offering **Install WSL** and asks you to turn on virtualization in your PC's firmware (BIOS or UEFI) settings and to check that the Virtual Machine Platform Windows feature is on. If Windows runs in a virtual machine, turn on nested virtualization for that machine. Then restart the PC.
 
 ### Moving data fails after a Mac VM kernel update
 
@@ -175,9 +187,9 @@ A sign-in link expires after 10 minutes. The diagnostic report then records the 
 
 If you cancel in the app, or the app refuses access, the connection service marks the sign-in as failed. While Nod waits for the sign-in, it sees this within a few seconds, ends the sign-in and records it as cancelled. You can connect again at once.
 
-### An app tool fails with HTTP 403
+### An app tool or file upload fails with HTTP 403
 
-If an app tool error shows `HTTP 403` and a UTC time, [report a bug with a diagnostic report](/deploy/troubleshooting/#report-a-bug-with-a-diagnostic-report). Include that time and any Cloudflare Ray ID in your feedback text. The displayed `0x` is a formatting prefix; support removes it before searching Cloudflare.
+If an app tool or file upload error shows `HTTP 403` and a UTC time, [report a bug with a diagnostic report](/deploy/troubleshooting/#report-a-bug-with-a-diagnostic-report). Include that time and any Cloudflare Ray ID in your feedback text. The displayed `0x` is a formatting prefix; support removes it before searching Cloudflare.
 
 ### An app tool isn't offered or fails with HTTP 404
 
@@ -272,22 +284,23 @@ To report a bug, use the [bug report form](https://github.com/n8n-io/nod/issues/
 
 The `nod-feedback-report-v3` JSON attachment connects the steps before a failure with the affected chat, agent work, app usage, and connections. It helps with support, debugging, and product improvement. It combines technical metadata with recent content after best-effort redaction.
 
-| Section                 | What it shows                                                                                                                                                                                            |
-| ----------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Runtime                 | App version, release, platform, known model provider, model family, selected model ID, reasoning effort, model routes, and the trust check mode.                                                         |
-| System                  | The report time, time zone, operating system, CPU count, memory, Node.js, Electron and database versions, runtime uptime, container state, and database connection counts (limit, total, idle, waiting). |
-| Settings                | Locale, time zone, quiet hours, whether automatic preparation, local files, a notification rule or rules are set, spending limits, and each chat app's mode and link state. Rule text isn't included.    |
-| Chat                    | Recent user and assistant message text, roles, character and attachment counts, and reply metadata.                                                                                                      |
-| Turns and agent work    | Request source, channel, outcome, waiting state, queue and run duration, tool category, parent-child relationships, and whether a background check stopped at screening (its outcome shows the rest).    |
-| Model usage             | Request outcomes, duration, token counts, recorded cost and estimates, model IDs, known model categories and operations, and a 24-hour summary by model and operation.                                   |
-| Tasks and schedules     | State, progress counts, enabled state, overdue work, and recent run and failure counts.                                                                                                                  |
-| Connections             | Managed app, browser, direct connection, and model connection state, plus reconnect and event-delivery health.                                                                                           |
-| Channels                | Receiving and delivery states, with a permitted failure reason.                                                                                                                                          |
-| Runtime logs            | Recent tool inputs and results, and connection activity.                                                                                                                                                 |
-| Failures                | Application and background failures with error class, message, stack with source file names, status, exit code and process output. A repeated failure appears once with a count.                         |
-| Startup log             | Desktop startup, runtime preparation and update steps: versions, update check, download, install and restart results, and exit codes.                                                                    |
-| App activity and errors | Recent screen categories, API failure categories and status codes, UI errors, failed requests with the server's reason, live update disconnects, and captured app error messages and stacks.             |
-| App window              | Whether the window was online and visible, the live update connection state, the age of the last update, saved and displayed message counts, window size, locale, and clock difference to the runtime.   |
+| Section                 | What it shows                                                                                                                                                                                                                                                                 |
+| ----------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Runtime                 | App version, release, platform, known model provider, model family, selected model ID, reasoning effort, model routes, and the trust check mode.                                                                                                                              |
+| System                  | The report time, time zone, operating system, CPU count, memory, Node.js, Electron and database versions, runtime uptime, container state, and database connection counts (limit, total, idle, waiting).                                                                      |
+| Settings                | Locale, time zone, quiet hours, whether automatic preparation, local files, a notification rule or rules are set, spending limits, and each chat app's mode and link state. Rule text isn't included.                                                                         |
+| Chat                    | Recent user and assistant message text, roles, character and attachment counts, reply metadata, and which chat (`main` or a short bot ID) each message belongs to.                                                                                                            |
+| Turns and agent work    | Request source, channel, outcome, waiting state, queue and run duration, tool category, parent-child relationships, chat label (`main` or a short bot ID), and whether a background check stopped at screening (its outcome shows the rest).                                  |
+| Bots                    | Short report-local bot IDs (`b1`, `b2`, …), status, selected model, schedule count, and whether instructions and a team note exist. Bot names, jobs, instructions, and note text aren't included.                                                                             |
+| Model usage             | Request outcomes, duration, token counts, recorded cost and estimates, model IDs, known model categories and operations, and a 24-hour summary by model and operation.                                                                                                        |
+| Tasks and schedules     | State, progress counts, enabled state, overdue work, recent run and failure counts, and chat label (`main` or a short bot ID).                                                                                                                                                |
+| Connections             | Managed app, browser, direct connection, and model connection state, plus reconnect and event-delivery health.                                                                                                                                                                |
+| Channels                | Receiving and delivery states, with a permitted failure reason.                                                                                                                                                                                                               |
+| Runtime logs            | Recent tool inputs and results, and connection activity.                                                                                                                                                                                                                      |
+| Failures                | Application and background failures with error class, message, stack with source file names, status, exit code and process output. A repeated failure appears once with a count.                                                                                              |
+| Startup log             | Desktop startup, runtime preparation and update steps: versions, update check, download, install and restart results, and exit codes.                                                                                                                                         |
+| App activity and errors | Recent screen categories, API failure categories and status codes, UI errors, failed requests with the server's reason, live update disconnects, and captured app error messages and stacks.                                                                                  |
+| App window              | Whether the window was online and visible, which chat the report was sent from (`main`, a short bot ID, or none), the live update connection state, the age of the last update, saved and displayed message counts, window size, locale, and clock difference to the runtime. |
 
 Database activity covers the latest 24 hours for your account across its conversations and background work. Each database section includes at most 200 entries, or 400 for agent execution events. Connection and schedule sections show current state. Report-local labels preserve execution relationships without exporting their original IDs. Activity uses relative ages and durations. The report carries one absolute time: when it was prepared.
 

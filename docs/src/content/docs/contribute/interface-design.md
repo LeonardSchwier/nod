@@ -41,6 +41,8 @@ The palette lives in [`src/web/theme.css`](https://github.com/n8n-io/nod/blob/ma
 | Sent message         | `--chat-sent`            | `--pink-20` (#ffd0d9)    | `--pink-80`           |
 | Text on sent message | `--chat-sent-foreground` | `--black`                | `--white`             |
 
+In a bot's chat, `.app-shell` carries `data-tone` with its 3D avatar's color, and `theme.css` derives the accent, link, primary, sent-bubble, selection, focus and pink chart variables from it, while the canvas and surfaces stay neutral. So a chat element follows the bot's color only if it uses these variables: never write `--brand-pink`, a `--pink-*` step or a pink hex in chat UI. Color text and icons with `--accent` or `--link`, not `--primary`, which is a fill and is too light for text in several avatar colors.
+
 Use black text on brand pink. Brand pink text doesn't have enough contrast on a light surface, so light-theme links and keyboard focus use deep pink, `--pink-70`.
 
 | Element                                         | Minimum contrast |
@@ -110,9 +112,15 @@ Use `isPrimaryModifier` for Command on macOS and Control on Windows and Linux. G
 
 Use `Tabs` for switching between related panels. Apps and workbook sheets use pills; Settings and diagnostics use the underline variant. The component owns selection, focus and arrow-key navigation. Pages own the content and can refuse a tab change while an edit needs saving. Keep page-specific tab styles to layout and spacing.
 
-Use `ActionMenu` for a button that opens a list of actions or choices. It shares menu spacing, selection, disabled states, keyboard navigation, dismissal and focus return. Message and microphone menus reuse its surface, items and navigation while keeping their own context-click, recording and permission behavior.
+Use `ActionMenu` for a button that opens a list of actions or choices. It shares menu spacing, selection, disabled states, keyboard navigation, dismissal and focus return. Menus that open from somewhere other than one button, such as the message, microphone and voice menus, build on `useActionMenu`, `ActionMenuPopup` and `ActionMenuItem` so they keep the same Tab, Escape and focus-return rules while adding their own context-click, recording, search and permission behavior.
 
-Keep searchable selection in `SearchPicker`. Form popovers, editor tools, emoji pickers and native system menus retain their own interaction rules.
+Use `ToggleGroup` and `Toggle` from `ui.tsx` for a row of pressed buttons, such as view switches and filters. Tab lands on the pressed button and the arrow keys move along the row. Use a Base UI `RadioGroup` only when choosing an option doesn't send or move on right away, since its arrow keys pick as they move.
+
+Short confirmations that leave on their own, such as a saved schedule or sent feedback, use a Base UI `Toast` manager, so they pause while hovered or focused and F6 reaches them. Notices that stay until the person acts, such as desktop updates, remain status panels.
+
+Confirm a delete, disconnect, reset or discard with `AlertDialog` and `DialogContent` from `ui.tsx`. A click outside doesn't dismiss it, so the person answers with a button or Escape.
+
+Use `Select` from `ui.tsx` for a short list where one option is picked, and place it in a `Field` so its label and hint reach the trigger. Keep searchable selection in `SearchPicker`. Form popovers, editor tools, emoji pickers and native system menus retain their own interaction rules.
 
 <details>
 <summary>Rules for each surface</summary>

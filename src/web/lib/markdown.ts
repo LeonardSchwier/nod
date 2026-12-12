@@ -1,7 +1,26 @@
 import type { Root, Text, Element } from 'hast';
 import type { Root as MarkdownRoot } from 'mdast';
 import remarkInlineLinks from 'remark-inline-links';
+import remarkGfm from 'remark-gfm';
+import remarkParse from 'remark-parse';
+import { unified } from 'unified';
 import { SKIP, visit } from 'unist-util-visit';
+
+const markdown = unified().use(remarkParse).use(remarkGfm);
+
+const blocks = new Set(['paragraph', 'heading', 'listItem', 'tableCell', 'blockquote', 'break']);
+
+export function plainText(source: string) {
+  const parts: string[] = [];
+  visit(markdown.parse(source), (node) => {
+    if (node.type === 'text' || node.type === 'inlineCode') parts.push(node.value);
+    else if (node.type === 'code') parts.push(` ${node.value} `);
+    else if (node.type === 'image' && node.alt) parts.push(node.alt);
+    else if (blocks.has(node.type) || (node.type === 'html' && /^<br\s*\/?>$/i.test(node.value)))
+      parts.push(' ');
+  });
+  return parts.join('').replace(/\s+/g, ' ').trim();
+}
 
 export function remarkLinkDestinations() {
   return (tree: MarkdownRoot) => {
@@ -25,6 +44,51 @@ export function rehypeMessageBreaks() {
         if (next?.type === 'text' && next.value.startsWith('\n')) next.value = next.value.slice(1);
       });
       return SKIP;
+    });
+  };
+}
+
+const directed = new Set([
+  'p',
+  'li',
+  'ul',
+  'ol',
+  'h1',
+  'h2',
+  'h3',
+  'h4',
+  'h5',
+  'h6',
+  'blockquote',
+  'table',
+  'td',
+  'th',
+]);
+
+function letters(node: Root | Element, count = { rtl: 0, ltr: 0 }) {
+  for (const child of node.children) {
+    if (child.type === 'text') {
+      for (const letter of child.value.match(/\p{L}/gu) ?? [])
+        if (
+          /[\p{Script=Hebrew}\p{Script=Arabic}\p{Script=Syriac}\p{Script=Thaana}\p{Script=Nko}]/u.test(
+            letter,
+          )
+        )
+          count.rtl++;
+        else count.ltr++;
+    } else if (child.type === 'element' && child.tagName !== 'code' && child.tagName !== 'pre')
+      letters(child, count);
+  }
+  return count;
+}
+
+export function rehypeTextDirection() {
+  return (tree: Root) => {
+    visit(tree, 'element', (node) => {
+      if (node.tagName === 'pre' || node.tagName === 'code') return SKIP;
+      if (!directed.has(node.tagName)) return;
+      const { rtl, ltr } = letters(node);
+      if (rtl > ltr) node.properties = { ...node.properties, dir: 'rtl' };
     });
   };
 }

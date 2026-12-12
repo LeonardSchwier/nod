@@ -1911,7 +1911,10 @@ test('documentation search ranks sections, bounds reads and cannot read files ou
   await writeFile(join(directory, 'private.md'), 'OutsideSecretMarker');
   await symlink(join(directory, 'private.md'), join(root, 'private.md'));
   await symlink(directory, join(root, 'outside'));
-  await writeFile(join(root, 'index.md'), '---\ntitle: What is Nod\n---\nFixture documentation.');
+  await writeFile(
+    join(root, 'index.md'),
+    '---\ntitle: What is Nod\n---\nFixture documentation.\n\n## What Nod can do\n\nFixture capabilities.',
+  );
   await writeFile(join(root, 'noisy.md'), '---\ntitle: Nod apps\n---\nNod. New status.');
   for (let index = 0; index < 9; index++)
     await writeFile(
@@ -1925,6 +1928,7 @@ test('documentation search ranks sections, bounds reads and cannot read files ou
   );
   const docs = createDocumentation(root);
   assert.equal((await docs.search('What is Nod?'))[0].id, 'index');
+  assert.equal((await docs.search('What can you do?'))[0].id, 'index#what-nod-can-do');
   const results = await docs.search('zero data retention');
   assert.equal(results[0].id, 'trust/privacy#zero-data-retention');
   assert.equal(results[0].url, 'https://nod.n8n.io/docs/trust/privacy/#zero-data-retention');
@@ -4804,4 +4808,38 @@ describe('memory evidence resend through the runtime', () => {
     assert.equal(memory(second)?.alreadyInConversation, 1);
     assert.deepEqual(ids(await turn({ ids: [], messages: everything })), [last.id]);
   });
+});
+
+test('ownerContext reports computer use independently of localFiles availability', async () => {
+  const { ownerContext } = await import('../src/runtime/prompt.ts');
+  const base = {
+    threadId: 't',
+    sessionId: 's',
+    turnId: 'u',
+    prompt: '',
+    history: [],
+    workspacePath: '/tmp',
+    signal: new AbortController().signal,
+    attachments: [],
+    emit: async () => {},
+    reply: async () => {},
+    delta: () => {},
+    publish: async () => ({ id: '', name: '', mimeType: 'text/plain', size: 0, url: '' }),
+    requestCredential: async () => ({ handoff: true as const }),
+    integration: async () => ({}),
+    manage: async () => ({}),
+  };
+  const computerOnly = ownerContext({ ...base, computerUse: true });
+  assert.match(computerOnly, /use apps on it with the computer tool/);
+  assert.doesNotMatch(computerOnly, /cannot reach the owner's computer/);
+  const computerOffOnly = ownerContext({ ...base, computerUseOff: true });
+  assert.match(computerOffOnly, /Settings → Computer use/);
+  assert.doesNotMatch(computerOffOnly, /cannot reach the owner's computer/);
+  const neither = ownerContext(base);
+  assert.match(neither, /cannot reach the owner's computer/);
+  const both = ownerContext({ ...base, localFiles: true, computerUse: true });
+  assert.match(
+    both,
+    /work with files on the owner's computer.*use apps on it with the computer tool/,
+  );
 });

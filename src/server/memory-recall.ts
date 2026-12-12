@@ -109,6 +109,7 @@ export function createMemoryRecall(options: {
           )
         : undefined,
     );
+    const planTimedOut = planDeadline.aborted;
     const plan = parsed.success
       ? parsed.data
       : {
@@ -146,6 +147,7 @@ export function createMemoryRecall(options: {
           text: message.text.slice(0, 1200),
           at: message.created_at.toISOString(),
           shortened: message.shortened || message.text.length > 1200,
+          ...(message.chat ? { chat: message.chat } : {}),
         });
       }
       if (searches.at(-1)?.query === query) searches.pop();
@@ -178,7 +180,10 @@ export function createMemoryRecall(options: {
     let candidates = [...messages.values()];
     const rankDeadline = AbortSignal.timeout(1_000);
     const ranked = rankSchema.safeParse(
-      options.curator.configured && canContinue() && (facts.length || candidates.length)
+      !planTimedOut &&
+        options.curator.configured &&
+        canContinue() &&
+        (facts.length || candidates.length)
         ? await ask(
             rankInstructions,
             { request, mode: plan.mode, notes: facts, messages: candidates },

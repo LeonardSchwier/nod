@@ -52,7 +52,7 @@ import {
   stopThread,
   submitUserMessage,
 } from './thread.ts';
-import { reactionReplySql } from './turn-chain.ts';
+import { laterSupersedingTurnSql, reactionReplySql } from './turn-chain.ts';
 import { VaultError } from './vault.ts';
 import { loopbackHost } from '../shared/loopback.ts';
 import { isMessageReaction } from '../shared/emoji.ts';
@@ -80,7 +80,7 @@ import { validateRequestText } from './request-text.ts';
 import { confirmationChangedEvent } from './approvals.ts';
 import { createCardInteractions } from './card-interactions.ts';
 
-const messageFields = `m.id,m.role,m.text,CASE WHEN m.role='user' THEN m.display_text END AS "displayText",m.audio_caption AS "audioCaption",m.turn_id AS "turnId",m.created_at AS "createdAt",m.attachments,m.stream_id AS "streamId",m.reaction,m.assistant_reaction AS "assistantReaction",m.reply_to_message_id AS "replyToMessageId",m.suggestions,m.presentation,m.answer_choices AS "answerChoices",(${pendingAnswerChoicesSql}) AS "answerChoicesPending",
+const messageFields = `m.id,m.role,m.text,m.bot_id AS "botId",CASE WHEN m.role='user' THEN m.display_text END AS "displayText",m.audio_caption AS "audioCaption",m.turn_id AS "turnId",m.created_at AS "createdAt",m.attachments,m.stream_id AS "streamId",m.reaction,m.assistant_reaction AS "assistantReaction",m.reply_to_message_id AS "replyToMessageId",m.suggestions,m.presentation,m.answer_choices AS "answerChoices",(${pendingAnswerChoicesSql}) AS "answerChoicesPending",
  (m.role='user' AND (m.approval_answer IS NOT NULL OR (m.question_answer IS NOT NULL AND m.text<>'' AND jsonb_array_length(m.attachments)=0))) AS "cardAnswer",
  (m.role='user' AND m.card_choice) AS "cardChoice",
  CASE WHEN m.role='assistant' AND m.answer_choices IS NOT NULL THEN (SELECT json_build_object('answer',a.question_answer,'text',a.text) FROM messages a
@@ -112,6 +112,14 @@ const messageFields = `m.id,m.role,m.text,CASE WHEN m.role='user' THEN m.display
      JOIN tasks k ON k.id=d.task_id AND k.owner_id=d.owner_id
      WHERE d.owner_id=m.owner_id AND d.message_id=m.id AND d.task_id IS NOT NULL AND d.task_revision>1
      ORDER BY d.created_at DESC,d.id DESC LIMIT 1) END AS "work",
+ CASE WHEN m.role='assistant' AND m.turn_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM messages n
+     WHERE n.owner_id=m.owner_id AND n.turn_id=m.turn_id AND n.role='assistant' AND (n.created_at,n.id)>(m.created_at,m.id))
+   THEN (SELECT s.id FROM turn_events e JOIN turns t ON t.id=e.turn_id AND t.owner_id=m.owner_id
+     JOIN schedules s ON s.owner_id=m.owner_id AND s.id::text=e.detail
+     WHERE e.turn_id=m.turn_id AND e.type='schedule_saved' ORDER BY e.created_at DESC LIMIT 1) END AS "scheduleId",
+ (m.role='assistant' AND m.presentation->>'type'='pass' AND EXISTS (
+   SELECT 1 FROM turns pt WHERE pt.owner_id=m.owner_id AND pt.source_id='pass:' || m.id::text
+ )) AS "passed",
  CASE WHEN target.id IS NULL OR ${reactionReplySql('target')} THEN NULL ELSE COALESCE(
    CASE WHEN m.role='assistant' AND target.role='assistant' THEN (SELECT json_build_object('id',o.id,'role','user','text','','isQuote',false)
      FROM tasks k JOIN messages o ON o.owner_id=k.owner_id AND o.role='user' AND o.hidden_at IS NULL AND o.id=COALESCE(
@@ -122,7 +130,9 @@ const messageFields = `m.id,m.role,m.text,CASE WHEN m.role='user' THEN m.display
        k.source_message_id)
      WHERE k.owner_id=m.owner_id AND k.message_id=target.id LIMIT 1) END,
    json_build_object('id',target.id,'role',target.role,'text',COALESCE(m.reply_quote,''),'isQuote',m.reply_quote IS NOT NULL)) END AS "replyTo"`;
-const chatMessageSql = `NOT ${reactionReplySql('m')}`;
+const chatScopeSql = (bot: string) =>
+  `NOT ${reactionReplySql('m')} AND m.bot_id IS NOT DISTINCT FROM ${bot}::uuid`;
+const chatMessageSql = `NOT ${reactionReplySql('m')} AND m.bot_id IS NULL`;
 const textMessageOptions = {
   bodyLimit: 8 * 1024 * 1024,
   config: { rateLimit: { max: 120, timeWindow: '1 minute' } },
@@ -178,9 +188,18 @@ type InteractionRow = {
 
 type MessageRow = Omit<
   Message,
-  'approval' | 'choiceAnswer' | 'cardAnswer' | 'cardChoice' | 'work' | 'interaction'
+  | 'approval'
+  | 'choiceAnswer'
+  | 'cardAnswer'
+  | 'cardChoice'
+  | 'work'
+  | 'interaction'
+  | 'scheduleId'
+  | 'passed'
 > & {
   work?: Message['work'] | null;
+  scheduleId?: string | null;
+  passed?: boolean | null;
   assistantReaction?: MessageReaction | null;
   approval?: ApprovalRow | null;
   choiceAnswer?: ChoiceAnswerRow | null;
@@ -205,6 +224,8 @@ function messageView(row: MessageRow): Message {
     cardChoice,
     retryable,
     work,
+    scheduleId,
+    passed,
     ...message
   } = row;
   const visual =
@@ -223,6 +244,8 @@ function messageView(row: MessageRow): Message {
       ? { answerChoices: choices.data, answerChoicesPending: answerChoicesPending === true }
       : {}),
     ...(answered ? { choiceAnswer: answered } : {}),
+    ...(typeof scheduleId === 'string' ? { scheduleId } : {}),
+    ...(passed ? { passed: true as const } : {}),
     ...(interaction
       ? {
           interaction: {
@@ -289,6 +312,7 @@ export interface AppDependencies {
   onboard?: (timeZone?: string, threadId?: string) => Promise<unknown>;
   forgetLearned?: () => Promise<void>;
   taskLedger?: (threadId?: string) => Promise<import('../shared/contracts.ts').Task[]>;
+  bots?: { list(): Promise<import('../shared/bots.ts').Bot[]> };
   activity?: () => Promise<Activity[]>;
   planningTasks?: () => string | undefined;
   phoneOffer?: () => Promise<PhoneOffer | undefined>;
@@ -421,7 +445,9 @@ export async function createApp(dependencies: AppDependencies = {}) {
       withFailureLog(dependencies.failureLog!, done),
     );
   if (dependencies.analytics) registerAnalyticsRoutes(app, dependencies.analytics);
+  let stopEventFanout = () => {};
   app.addHook('preClose', async () => {
+    stopEventFanout();
     for (const stream of streams) stream.end();
   });
   registerLocalAccess(
@@ -522,6 +548,7 @@ export async function createApp(dependencies: AppDependencies = {}) {
       };
     });
   const turnFields = `u.id,u.status,u.source,u.error,u.created_at AS "createdAt",u.finished_at AS "finishedAt",
+    u.bot_id AS "botId",
     CASE WHEN ${activeHandoffSql}
       THEN (SELECT m.id FROM messages m WHERE m.turn_id=u.id AND m.owner_id=u.owner_id AND m.role='assistant' ORDER BY m.created_at DESC,m.id DESC LIMIT 1) END AS "handoffMessageId"`;
   async function messageTurns(threadId: string, ids: string[]): Promise<Turn[]> {
@@ -551,8 +578,8 @@ export async function createApp(dependencies: AppDependencies = {}) {
     const hiddenMetadata = messageRows.then(({ rows }) =>
       pool.query<{ count: number; ids: string[]; visibleIds: string[] }>(
         `SELECT
-          (SELECT count(*)::int FROM messages WHERE owner_id=$1 AND thread_id=$2 AND hidden_at IS NOT NULL) AS count,
-          ARRAY(SELECT id FROM messages WHERE owner_id=$1 AND thread_id=$2 AND hidden_at IS NOT NULL
+          (SELECT count(*)::int FROM messages WHERE owner_id=$1 AND thread_id=$2 AND hidden_at IS NOT NULL AND bot_id IS NULL) AS count,
+          ARRAY(SELECT id FROM messages WHERE owner_id=$1 AND thread_id=$2 AND hidden_at IS NOT NULL AND bot_id IS NULL
             ORDER BY hidden_at DESC,id DESC LIMIT 150) AS ids,
           ARRAY(SELECT id FROM messages WHERE owner_id=$1 AND thread_id=$2
             AND id=ANY($3::uuid[]) AND hidden_at IS NULL) AS "visibleIds"`,
@@ -570,6 +597,7 @@ export async function createApp(dependencies: AppDependencies = {}) {
       phoneOffer,
       sleepNotice,
       tasks,
+      bots,
     ] = await Promise.all([
       messageRows,
       hiddenMetadata,
@@ -593,6 +621,7 @@ export async function createApp(dependencies: AppDependencies = {}) {
       dependencies.phoneOffer?.(),
       dependencies.sleepNotice?.(),
       dependencies.taskLedger?.(thread.id),
+      dependencies.bots?.list(),
     ]);
     const hasEarlierMessages = messages.rows.length > 150;
     const visibleIds = new Set(hiddenMessages.rows[0]!.visibleIds);
@@ -613,6 +642,7 @@ export async function createApp(dependencies: AppDependencies = {}) {
       ...(cleared ? { chatClearedAt: cleared } : {}),
       ...(recovery ? { chatRecovery: recovery } : {}),
       tasks,
+      bots: bots ?? [],
       hasEarlierMessages,
       hiddenMessageCount: hiddenMessages.rows[0]!.count,
       hiddenMessageIds: hiddenMessages.rows[0]!.ids,
@@ -629,22 +659,24 @@ export async function createApp(dependencies: AppDependencies = {}) {
     };
   });
   app.get('/api/messages/search', async (request) => {
-    const { q } = z.object({ q: z.string().trim().min(1).max(200) }).parse(request.query);
+    const { q, botId } = z
+      .object({ q: z.string().trim().min(1).max(200), botId: z.uuid().optional() })
+      .parse(request.query);
     const thread = await activeThread(pool);
     const { rows } = await pool.query(
       `SELECT ${messageFields},ts_headline('english',m.text,websearch_to_tsquery('english',$3),'StartSel="", StopSel="", MaxWords=35, MinWords=15, ShortWord=0') AS snippet
        FROM messages m LEFT JOIN messages target ON target.id=m.reply_to_message_id AND target.owner_id=m.owner_id AND target.hidden_at IS NULL
        LEFT JOIN LATERAL (
-         SELECT jsonb_path_query_array(m.presentation,'strict $.** ? (@.type() == "object").keyvalue() ? (@.key != "version" && @.key != "type" && @.key != "id" && @.key != "artifactId" && @.key != "sectionId" && @.key != "from" && @.key != "to" && @.key != "chart").value ? (@.type() == "string" || @.type() == "number")')
+         SELECT jsonb_path_query_array(m.presentation,'strict $.** ? (@.type() == "object").keyvalue() ? (@.key != "version" && @.key != "type" && @.key != "id" && @.key != "artifactId" && @.key != "sectionId" && @.key != "botId" && @.key != "from" && @.key != "to" && @.key != "chart").value ? (@.type() == "string" || @.type() == "number")')
            || jsonb_path_query_array(m.presentation,'strict $.** ? (@.type() == "array")[*] ? (@.type() == "string" || @.type() == "number")') AS content
          WHERE m.role='assistant' AND m.presentation->>'version'='1'
        ) visual ON true
-       WHERE m.owner_id=$1 AND m.thread_id=$2 AND m.hidden_at IS NULL AND ${chatMessageSql} AND (
+       WHERE m.owner_id=$1 AND m.thread_id=$2 AND m.hidden_at IS NULL AND ${chatScopeSql('$4')} AND (
          to_tsvector('english',m.text) @@ websearch_to_tsquery('english',$3) OR strpos(lower(m.text),lower($3))>0
          OR jsonb_to_tsvector('english',visual.content,'["string","numeric"]') @@ websearch_to_tsquery('english',$3)
          OR EXISTS (SELECT 1 FROM jsonb_array_elements_text(visual.content) value WHERE strpos(lower(value),lower($3))>0)
        ) ORDER BY m.created_at DESC,m.id DESC LIMIT 50`,
-      [ownerId, thread.id, q],
+      [ownerId, thread.id, q, botId ?? null],
     );
     const visualTexts = rows.flatMap((row) => {
       const fallback = row.role === 'assistant' ? visualText(row.presentation) : '';
@@ -671,17 +703,18 @@ export async function createApp(dependencies: AppDependencies = {}) {
   });
   app.get('/api/messages/around/:id', async (request) => {
     const { id } = z.object({ id: z.uuid() }).parse(request.params);
+    const { botId } = z.object({ botId: z.uuid().optional() }).parse(request.query);
     const thread = await activeThread(pool);
     const hit = (
       await pool.query(
-        `SELECT m.created_at FROM messages m WHERE m.id=$1 AND m.owner_id=$2 AND m.thread_id=$3 AND m.hidden_at IS NULL AND ${chatMessageSql}`,
-        [id, ownerId, thread.id],
+        `SELECT m.created_at FROM messages m WHERE m.id=$1 AND m.owner_id=$2 AND m.thread_id=$3 AND m.hidden_at IS NULL AND ${chatScopeSql('$4')}`,
+        [id, ownerId, thread.id, botId ?? null],
       )
     ).rows[0];
     if (!hit) throw Object.assign(new Error('Message not found.'), { statusCode: 404 });
     const { rows } = await pool.query(
-      `SELECT ${messageFields} FROM messages m LEFT JOIN messages target ON target.id=m.reply_to_message_id AND target.owner_id=m.owner_id AND target.hidden_at IS NULL WHERE m.owner_id=$1 AND m.thread_id=$2 AND m.hidden_at IS NULL AND ${chatMessageSql} AND m.created_at BETWEEN $3::timestamptz-interval '1 day' AND $3::timestamptz+interval '1 day' ORDER BY (m.id=$4) DESC,abs(extract(epoch FROM m.created_at-$3::timestamptz)),m.id LIMIT 60`,
-      [ownerId, thread.id, hit.created_at, id],
+      `SELECT ${messageFields} FROM messages m LEFT JOIN messages target ON target.id=m.reply_to_message_id AND target.owner_id=m.owner_id AND target.hidden_at IS NULL WHERE m.owner_id=$1 AND m.thread_id=$2 AND m.hidden_at IS NULL AND ${chatScopeSql('$5')} AND m.created_at BETWEEN $3::timestamptz-interval '1 day' AND $3::timestamptz+interval '1 day' ORDER BY (m.id=$4) DESC,abs(extract(epoch FROM m.created_at-$3::timestamptz)),m.id LIMIT 60`,
+      [ownerId, thread.id, hit.created_at, id, botId ?? null],
     );
     return messageViews(rows);
   });
@@ -707,6 +740,40 @@ export async function createApp(dependencies: AppDependencies = {}) {
           OR ($3::uuid IS NOT NULL AND (date_trunc('milliseconds',m.created_at AT TIME ZONE 'UTC'),m.id) < (date_trunc('milliseconds',$2::timestamptz AT TIME ZONE 'UTC'),$3::uuid)))
       ORDER BY date_trunc('milliseconds',m.created_at AT TIME ZONE 'UTC') DESC,m.id DESC LIMIT 61`,
       [ownerId, query.before ?? null, query.beforeId ?? null, thread.id],
+    );
+    const page = rows.rows.slice(0, 60);
+    return {
+      messages: await messageViews(page.reverse()),
+      hasMore: rows.rows.length > 60,
+    } satisfies MessageHistoryPage;
+  });
+  app.get<{ Params: { id: string } }>('/api/bots/:id/messages', async (request) => {
+    const botId = z.uuid().parse(request.params.id);
+    const query = z
+      .object({
+        before: z.iso.datetime({ offset: true }).optional(),
+        beforeId: z.uuid().optional(),
+      })
+      .parse(request.query);
+    const thread = await activeThread(pool);
+    if (
+      !(
+        await pool.query('SELECT 1 FROM bots WHERE id=$1 AND owner_id=$2 AND archived_at IS NULL', [
+          botId,
+          ownerId,
+        ])
+      ).rowCount
+    )
+      throw Object.assign(new Error('This bot was removed.'), { statusCode: 404 });
+    const rows = await pool.query(
+      `SELECT ${messageFields} FROM messages m
+      LEFT JOIN messages target ON target.id=m.reply_to_message_id AND target.owner_id=m.owner_id AND target.hidden_at IS NULL
+      WHERE m.owner_id=$1 AND m.thread_id=$4 AND m.hidden_at IS NULL AND ${chatScopeSql('$5')}
+        AND ($2::timestamptz IS NULL
+          OR ($3::uuid IS NULL AND date_trunc('milliseconds',m.created_at AT TIME ZONE 'UTC') < date_trunc('milliseconds',$2::timestamptz AT TIME ZONE 'UTC'))
+          OR ($3::uuid IS NOT NULL AND (date_trunc('milliseconds',m.created_at AT TIME ZONE 'UTC'),m.id) < (date_trunc('milliseconds',$2::timestamptz AT TIME ZONE 'UTC'),$3::uuid)))
+      ORDER BY date_trunc('milliseconds',m.created_at AT TIME ZONE 'UTC') DESC,m.id DESC LIMIT 61`,
+      [ownerId, query.before ?? null, query.beforeId ?? null, thread.id, botId],
     );
     const page = rows.rows.slice(0, 60);
     return {
@@ -768,6 +835,7 @@ export async function createApp(dependencies: AppDependencies = {}) {
       const submitted = await (dependencies.submitMessage ?? submitUserMessage)(text, [], {
         replyToMessageId: outcome.interaction.messageId,
         questionAnswer: { choiceIds: outcome.selected.map((opt) => opt.id) },
+        botId: outcome.interaction.botId ?? undefined,
         channel: 'web',
         client,
       });
@@ -870,6 +938,123 @@ export async function createApp(dependencies: AppDependencies = {}) {
     refresh();
     return { messageId: id, status: 'cancelled' };
   });
+  app.post('/api/messages/:id/pass', async (request, reply) => {
+    const { id } = z.object({ id: z.uuid() }).parse(request.params);
+    if (!publicConfiguration().llmReady)
+      return reply.code(503).send({
+        error: 'Choose a model in Models before sending a message.',
+        code: 'model_required',
+      });
+    const sourceId = `pass:${id}`;
+    const result = await transaction(async (client) => {
+      const thread = await lockThread(client);
+      const found = await client.query<{
+        presentation: unknown;
+        bot_id: string | null;
+        created_at: Date;
+      }>(
+        `SELECT presentation,bot_id,created_at FROM messages
+         WHERE id=$1 AND owner_id=$2 AND thread_id=$3 AND role='assistant' AND hidden_at IS NULL`,
+        [id, ownerId, thread.id],
+      );
+      const row = found.rows[0];
+      if (!row) return { ok: false as const, code: 'not_found' as const };
+      const visual = presentationSchema.safeParse(row.presentation);
+      if (!visual.success || visual.data.type !== 'pass')
+        return { ok: false as const, code: 'not_found' as const };
+      if (row.bot_id) {
+        const sourceBot = await client.query(
+          'SELECT 1 FROM bots WHERE id=$1 AND owner_id=$2 AND archived_at IS NULL',
+          [row.bot_id, ownerId],
+        );
+        if (!sourceBot.rowCount) return { ok: false as const, code: 'not_found' as const };
+      } else {
+        const cleared = await client.query<{ chat_cleared_at: Date | null }>(
+          'SELECT chat_cleared_at FROM threads WHERE id=$1 AND owner_id=$2',
+          [thread.id, ownerId],
+        );
+        const clearedAt = cleared.rows[0]?.chat_cleared_at;
+        if (clearedAt && row.created_at < clearedAt)
+          return { ok: false as const, code: 'not_found' as const };
+      }
+      const targetId = visual.data.botId;
+      const prior = (
+        await client.query<{ id: string; message_id: string | null }>(
+          'SELECT id,message_id FROM turns WHERE owner_id=$1 AND source_id=$2',
+          [ownerId, sourceId],
+        )
+      ).rows[0];
+      if (prior) {
+        return {
+          ok: true as const,
+          alreadySent: true,
+          botId: targetId,
+          submitted: { threadId: thread.id, turnId: prior.id, messageId: prior.message_id },
+        };
+      }
+      const target = (
+        await client.query<{ id: string; name: string }>(
+          'SELECT id,name FROM bots WHERE id=$1 AND owner_id=$2 AND archived_at IS NULL FOR SHARE',
+          [targetId, ownerId],
+        )
+      ).rows[0];
+      if (!target) return { ok: false as const, code: 'bot_removed' as const };
+      const waiting = await client.query(
+        `SELECT 1 FROM turns u
+         WHERE u.owner_id=$1 AND u.thread_id=$2 AND u.session_id=$3
+           AND ((u.status='waiting' AND NOT ${laterSupersedingTurnSql})
+             OR (u.status IN ('running','waiting')
+               AND EXISTS (SELECT 1 FROM approvals a WHERE a.owner_id=$1 AND a.turn_id=u.id AND a.status='pending')))
+         LIMIT 1`,
+        [ownerId, thread.id, target.id],
+      );
+      if (waiting.rowCount)
+        return {
+          ok: false as const,
+          code: 'bot_waiting' as const,
+          botId: target.id,
+          botName: target.name,
+        };
+      let accepted = false;
+      const submitted = await (dependencies.submitMessage ?? submitUserMessage)(
+        visual.data.body,
+        [],
+        {
+          botId: target.id,
+          sourceId,
+          channel: 'web',
+          skipConfirmation: true,
+          onInserted: () => {
+            accepted = true;
+          },
+          client,
+        },
+      );
+      if (accepted && dependencies.analytics) {
+        const capture = snapshotAnalytics(dependencies.analytics);
+        afterCommit(client, () => {
+          capture?.({ event: 'owner_message_accepted', properties: { channel: 'web' } });
+        });
+      }
+      return { ok: true as const, alreadySent: false, botId: target.id, submitted };
+    }, pool);
+    if (!result.ok) {
+      if (result.code === 'not_found')
+        return reply.code(404).send({ error: 'Message not found.', code: 'pass_not_found' });
+      if (result.code === 'bot_removed')
+        return reply.code(404).send({ error: 'This bot was removed.', code: 'bot_removed' });
+      return reply.code(409).send({
+        error: `${result.botName} is waiting for your answer in its chat.`,
+        code: 'bot_waiting',
+      });
+    }
+    refresh();
+    return {
+      botId: result.botId,
+      alreadySent: result.alreadySent,
+      submitted: result.submitted,
+    };
+  });
   app.post('/api/interactions/:id/dismiss', async (request, reply) => {
     const { id } = z.object({ id: z.uuid() }).parse(request.params);
     const capture = snapshotAnalytics(dependencies.analytics);
@@ -962,6 +1147,8 @@ export async function createApp(dependencies: AppDependencies = {}) {
       !input.approvalAnswer &&
       !input.verificationRequestId
     ) {
+      if (input.botId)
+        throw Object.assign(new Error('/clear works in Nod’s chat only.'), { statusCode: 400 });
       if (input.attachmentIds.length)
         throw Object.assign(new Error('Send /clear as a text message without attachments.'), {
           statusCode: 400,
@@ -1005,6 +1192,7 @@ export async function createApp(dependencies: AppDependencies = {}) {
         replyToMessageId: input.replyToMessageId,
         replyQuote: input.replyQuote,
         seenMessageId: input.seenMessageId,
+        botId: input.botId,
         threadId: input.threadId,
         chatClearedAt: input.chatClearedAt,
         clientMessageId,
@@ -1019,58 +1207,93 @@ export async function createApp(dependencies: AppDependencies = {}) {
       ...(input.displayText !== undefined ? { displayText: input.displayText } : {}),
     };
   });
-  app.post('/api/thread/stop', () => {
+  app.post('/api/thread/stop', (request) => {
     const capture = snapshotAnalytics(dependencies.analytics);
+    const scope = z
+      .object({ botId: z.uuid().optional(), all: z.literal(true).optional() })
+      .strict()
+      .parse(request.body ?? {});
     return audioMessages.pause(async () => {
-      const { browsers } = await stopThread(capture);
+      const { browsers } = await stopThread(capture, scope);
       await Promise.allSettled(browsers.map((id) => dependencies.computer?.clear(id)));
       return { ok: true };
     });
   });
+  const serializeEvent = (event: ServerEvent) => {
+    const payload =
+      event.type === 'refresh'
+        ? { type: 'refresh' }
+        : event.type === 'activity' && event.ownerId === ownerId
+          ? { type: 'activity', items: event.items }
+          : event.type === 'delta' && event.ownerId === ownerId && event.channel === 'web'
+            ? {
+                type: 'delta',
+                threadId: event.threadId,
+                turnId: event.turnId,
+                ...(event.botId ? { botId: event.botId } : {}),
+                text: event.text,
+                streamId: event.streamId,
+                done: event.done,
+              }
+            : event.type === 'trace' && event.ownerId === ownerId
+              ? { type: 'trace', turnId: event.turnId }
+              : undefined;
+    return payload ? `data: ${JSON.stringify(payload)}\n\n` : undefined;
+  };
+  const eventStreams = new Set<ServerResponse>();
+  let keepalive: ReturnType<typeof setInterval> | undefined;
+  const writable = (stream: ServerResponse) => !stream.destroyed && !stream.writableEnded;
+  const broadcast = (event: ServerEvent) => {
+    if (!eventStreams.size) return;
+    const frame = serializeEvent(event);
+    if (!frame) return;
+    for (const stream of eventStreams) {
+      if (writable(stream)) stream.write(frame);
+    }
+  };
+  stopEventFanout = () => {
+    events.off('event', broadcast);
+    if (keepalive) {
+      clearInterval(keepalive);
+      keepalive = undefined;
+    }
+    eventStreams.clear();
+  };
+  const refreshFrame = 'data: {"type":"refresh"}\n\n';
   app.get('/api/events', async (_request, reply) => {
     reply.hijack();
-    if (reply.raw.destroyed || reply.raw.writableEnded) return;
-    streams.add(reply.raw);
-    reply.raw.writeHead(200, {
-      'Content-Type': 'text/event-stream',
-      'Cache-Control': 'no-store, no-transform',
-      Connection: 'keep-alive',
-      'X-Accel-Buffering': 'no',
-    });
-    reply.raw.flushHeaders();
-    const send = (event: ServerEvent) => {
-      const payload =
-        event.type === 'refresh'
-          ? { type: 'refresh' }
-          : event.type === 'activity' && event.ownerId === ownerId
-            ? { type: 'activity', items: event.items }
-            : event.type === 'delta' && event.ownerId === ownerId && event.channel === 'web'
-              ? {
-                  type: 'delta',
-                  threadId: event.threadId,
-                  turnId: event.turnId,
-                  text: event.text,
-                  streamId: event.streamId,
-                  done: event.done,
-                }
-              : event.type === 'trace' && event.ownerId === ownerId
-                ? { type: 'trace', turnId: event.turnId }
-                : undefined;
-      if (payload && !reply.raw.destroyed) reply.raw.write(`data: ${JSON.stringify(payload)}\n\n`);
-    };
-    send({ type: 'refresh' });
-    events.on('event', send);
-    const timer = setInterval(() => {
-      if (!reply.raw.destroyed) reply.raw.write(': keepalive\n\n');
-    }, 15000);
-    timer.unref();
+    if (!writable(reply.raw)) return;
     const cleanup = () => {
       streams.delete(reply.raw);
-      clearInterval(timer);
-      events.off('event', send);
+      eventStreams.delete(reply.raw);
+      if (!eventStreams.size) stopEventFanout();
     };
     reply.raw.on('close', cleanup);
-    if (reply.raw.destroyed) cleanup();
+    if (!eventStreams.size) {
+      events.on('event', broadcast);
+      keepalive = setInterval(() => {
+        for (const stream of eventStreams) {
+          if (writable(stream)) stream.write(': keepalive\n\n');
+        }
+      }, 15000);
+      keepalive.unref();
+    }
+    streams.add(reply.raw);
+    eventStreams.add(reply.raw);
+    try {
+      reply.raw.writeHead(200, {
+        'Content-Type': 'text/event-stream',
+        'Cache-Control': 'no-store, no-transform',
+        Connection: 'keep-alive',
+        'X-Accel-Buffering': 'no',
+      });
+      reply.raw.flushHeaders();
+      if (writable(reply.raw)) reply.raw.write(refreshFrame);
+    } catch (error) {
+      cleanup();
+      throw error;
+    }
+    if (!writable(reply.raw)) cleanup();
   });
   app.post('/api/uploads', async (request) => {
     const file = await request.file();
