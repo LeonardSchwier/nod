@@ -72,7 +72,7 @@ type AnalyticsEvents = {
   presentation_viewed: { kind: Presentation['type'] };
   presentation_action: {
     kind: Presentation['type'];
-    action: 'open' | 'copy';
+    action: 'open' | 'copy' | 'pass';
     location: 'message' | 'drawer';
   };
   schedule_notice_viewed: { kind: ScheduleNoticeKind };
@@ -89,6 +89,7 @@ type AnalyticsEvents = {
   team_bots_card_viewed: { location: 'sidebar' | 'sidebar_popover' | 'mobile_menu' };
   team_bots_notify_clicked: { location: 'sidebar' | 'sidebar_popover' | 'mobile_menu' };
   team_bots_card_dismissed: { location: 'sidebar' | 'sidebar_popover' | 'mobile_menu' };
+  bots_intro_answered: { choice: 'create' | 'later' | 'close' };
   artifact_viewed: { kind: AttachmentKind | 'file'; location: 'message' | 'drawer' };
   artifact_action: {
     kind: AttachmentKind | 'file';
@@ -97,18 +98,33 @@ type AnalyticsEvents = {
       'copy' | 'download' | 'download_requested' | 'open' | 'print' | 'reveal' | 'reuse_requested';
   };
   settings_viewed: {
-    tab: 'general' | 'notifications' | 'models' | 'voice' | 'memory' | 'computer' | 'privacy';
+    tab:
+      | 'general'
+      | 'notifications'
+      | 'models'
+      | 'voice'
+      | 'memory'
+      | 'skills'
+      | 'computer'
+      | 'privacy';
   };
   chat_message_sent: {
     has_attachments: boolean;
     is_reply: boolean;
-    source: 'composer' | 'task_card' | 'ask_nod' | 'task_reply' | 'answer_choice' | 'approval_card';
+    source:
+      | 'composer'
+      | 'task_card'
+      | 'ask_nod'
+      | 'pass'
+      | 'task_reply'
+      | 'answer_choice'
+      | 'approval_card';
     input: 'text' | 'voice';
   };
   chat_stop_requested: undefined;
   task_card_started: {
     kind?: 'immediate' | 'ongoing';
-    origin: 'learned' | 'common' | 'fixed';
+    origin: 'learned' | 'common' | 'fixed' | 'helper';
     position: number;
   };
   setup_link_clicked: { setup: 'app' | 'vault' | 'browser' };
@@ -176,6 +192,7 @@ const presentationKinds = [
   'facts',
   'compare',
   'draft',
+  'pass',
 ];
 const scheduleNoticeKinds = [
   'failed_model',
@@ -259,7 +276,7 @@ const eventProperties: Record<keyof AnalyticsEvents, Record<string, readonly unk
   presentation_viewed: { kind: presentationKinds },
   presentation_action: {
     kind: presentationKinds,
-    action: ['open', 'copy'],
+    action: ['open', 'copy', 'pass'],
     location: ['message', 'drawer'],
   },
   schedule_notice_viewed: { kind: scheduleNoticeKinds },
@@ -280,6 +297,7 @@ const eventProperties: Record<keyof AnalyticsEvents, Record<string, readonly unk
   team_bots_card_viewed: { location: ['sidebar', 'sidebar_popover', 'mobile_menu'] },
   team_bots_notify_clicked: { location: ['sidebar', 'sidebar_popover', 'mobile_menu'] },
   team_bots_card_dismissed: { location: ['sidebar', 'sidebar_popover', 'mobile_menu'] },
+  bots_intro_answered: { choice: ['create', 'later', 'close'] },
   artifact_viewed: { kind: artifactKinds, location: ['message', 'drawer'] },
   artifact_action: {
     kind: artifactKinds,
@@ -295,18 +313,26 @@ const eventProperties: Record<keyof AnalyticsEvents, Record<string, readonly unk
     ],
   },
   settings_viewed: {
-    tab: ['general', 'notifications', 'models', 'voice', 'memory', 'computer', 'privacy'],
+    tab: ['general', 'notifications', 'models', 'voice', 'memory', 'skills', 'computer', 'privacy'],
   },
   chat_message_sent: {
     has_attachments: [true, false],
     is_reply: [true, false],
-    source: ['composer', 'task_card', 'ask_nod', 'task_reply', 'answer_choice', 'approval_card'],
+    source: [
+      'composer',
+      'task_card',
+      'ask_nod',
+      'pass',
+      'task_reply',
+      'answer_choice',
+      'approval_card',
+    ],
     input: ['text', 'voice'],
   },
   chat_stop_requested: {},
   task_card_started: {
     kind: ['immediate', 'ongoing'],
-    origin: ['learned', 'common', 'fixed'],
+    origin: ['learned', 'common', 'fixed', 'helper'],
     position: [0, 1, 2, 3, 4, 5],
   },
   setup_link_clicked: { setup: ['app', 'vault', 'browser'] },
@@ -585,7 +611,8 @@ function sanitizeEvent(event: CaptureResult | null): CaptureResult | null {
       event.event === 'schedule_notice_action' ||
       event.event === 'team_bots_card_viewed' ||
       event.event === 'team_bots_notify_clicked' ||
-      event.event === 'team_bots_card_dismissed') &&
+      event.event === 'team_bots_card_dismissed' ||
+      event.event === 'bots_intro_answered') &&
     Object.entries(allowed).some(([key, values]) => !values.includes(event.properties[key]))
   )
     return null;

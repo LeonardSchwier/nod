@@ -14,10 +14,6 @@
   margin-bottom: 32px;
   align-items: center;
 }
-.page-title-row {
-  display: flex;
-  align-items: center;
-}
 .secondary-heading-actions {
   display: flex;
   align-items: center;
@@ -205,13 +201,16 @@
   cursor: pointer;
 }
 .statement-value:hover,
-.statement-value[data-state='open'] {
+.statement-value[data-popup-open] {
   border-bottom-style: solid;
 }
 .statement-value:focus-visible {
   outline: 2px solid var(--primary);
   outline-offset: 2px;
   border-radius: 4px;
+}
+.statement-pop-positioner {
+  z-index: 60;
 }
 .statement-pop {
   z-index: 60;

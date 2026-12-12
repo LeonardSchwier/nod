@@ -253,7 +253,9 @@ export class IntegrationConnectionError extends Error {
           ? 429
           : reason === 'timeout'
             ? 504
-            : 502;
+            : status === 503
+              ? 503
+              : 502;
   }
 }
 export interface IntegrationBackoff {
@@ -339,6 +341,7 @@ export interface IntegrationProvider {
     signal?: AbortSignal,
   ): Promise<IntegrationSession>;
   deleteSession(id: string): Promise<void>;
+  supportsReconnect?(service: IntegrationService): boolean;
   reconnectAccount?(
     ownerId: string,
     service: IntegrationService,

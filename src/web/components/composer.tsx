@@ -9,6 +9,7 @@ import {
   type SetStateAction,
 } from 'react';
 import { EditorContent, useEditor } from '@tiptap/react';
+import { Progress } from '@base-ui/react/progress';
 import type { JSONContent } from '@tiptap/core';
 import {
   ArrowUp,
@@ -78,6 +79,8 @@ export type ComposerSendResult =
 
 interface ComposerProps {
   active?: boolean;
+  name?: string;
+  placeholder?: string;
   draftKey?: string;
   privateReply?: boolean;
   restoreReply?(reply: Message['replyTo']): void;
@@ -87,7 +90,7 @@ interface ComposerProps {
   text?: string;
   setText?(value: SetStateAction<string>): void;
   onEdit?(): void;
-  replyTo: Message['replyTo'];
+  replyTo: (NonNullable<Message['replyTo']> & { from?: string }) | null | undefined;
   replyPreviewPending?: boolean;
   retryReplyPreview?(): void;
   clearReply(): void;
@@ -99,11 +102,15 @@ interface ComposerProps {
   ): Promise<ComposerSendResult>;
   onStop?(): void;
   stopping?: boolean;
+  requestedAttachment?: { id: string; artifact: Artifact };
+  onAttachmentHandled?(id: string): void;
 }
 
 export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Composer(
   {
     active = true,
+    name = 'Nod',
+    placeholder: emptyPlaceholder,
     ready: readyProp,
     allowClearWithoutModel = false,
     busy = false,
@@ -120,6 +127,8 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     replyPreviewPending = false,
     retryReplyPreview,
     privateReply = false,
+    requestedAttachment,
+    onAttachmentHandled,
   },
   ref,
 ) {
@@ -183,6 +192,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   const lastText = useRef(text);
   const lastDocMarkdown = useRef<{ doc: unknown; markdown: string } | null>(null);
   const restoringText = useRef(false);
+  const pendingPrepend = useRef<string[]>([]);
   const pendingDraft = useRef<(() => void) | null>(null);
   function flushDraft() {
     pendingDraft.current?.();
@@ -197,7 +207,9 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     submit: () => {},
     upload: (_files: File[], _method: 'paste') => {},
   });
-  const placeholder = busy ? 'Send another message to Nod…' : 'Message Nod…';
+  const placeholder = busy
+    ? `Send another message to ${name}…`
+    : (emptyPlaceholder ?? `Message ${name}…`);
   const currentPlaceholder = useRef(placeholder);
   currentPlaceholder.current = placeholder;
   const extensions = useMemo(
@@ -214,10 +226,11 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     extensions,
     content: parseComposerMarkdown(text),
     immediatelyRender: false,
+    textDirection: 'auto',
     editorProps: {
       attributes: {
         role: 'textbox',
-        'aria-label': 'Message Nod',
+        'aria-label': `Message ${name}`,
         'aria-multiline': 'true',
         'aria-describedby': 'composer-keyboard-hint',
         class: 'composer-editor message-text',
@@ -235,7 +248,8 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     if (editor && !editor.isDestroyed) editor.view.dispatch(editor.state.tr);
   }, [editor, placeholder]);
   function focus() {
-    if (editor && !editor.isDestroyed) editor.commands.focus(undefined, { scrollIntoView: false });
+    if (editor && !editor.isDestroyed)
+      editor.commands.focus(editor.isEmpty ? 'end' : undefined, { scrollIntoView: false });
   }
   function restoreFocus() {
     if (document.activeElement === document.body || form.current?.contains(document.activeElement))
@@ -261,7 +275,11 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
         setText('');
       },
       prependText: (value) => {
-        if (editor && !editor.isDestroyed) {
+        if (!editor) {
+          pendingPrepend.current.push(value);
+          return;
+        }
+        if (!editor.isDestroyed) {
           const currentMarkdown =
             lastDocMarkdown.current?.doc === editor.state.doc
               ? lastDocMarkdown.current.markdown
@@ -305,6 +323,27 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
       if (saved.missing.length) setError(`Attach these files again: ${saved.missing.join(', ')}`);
       void renewAttachments(saved.attachments.map((item) => item.id));
     }
+    if (pendingPrepend.current.length) {
+      const prepended = pendingPrepend.current;
+      pendingPrepend.current = [];
+      const currentText = saved && !text ? saved.text : text;
+      const next = [...prepended, currentText].filter(Boolean).join('\n\n');
+      const existingContent =
+        currentText && !editor.isEmpty
+          ? (editor.state.doc.toJSON().content ?? [])
+          : currentText
+            ? (parseComposerMarkdown(currentText).content ?? [])
+            : [];
+      const content = [
+        ...prepended.flatMap((value) => parseComposerMarkdown(value).content ?? []),
+        ...existingContent,
+      ];
+      editor.commands.setContent({ type: 'doc', content }, { emitUpdate: false });
+      lastText.current = next;
+      restoringText.current = true;
+      setText(next);
+      editor.commands.focus('end');
+    }
   }, [editor]);
   useEffect(() => {
     if (restoringText.current && !text) return;
@@ -338,8 +377,30 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     }
   }, [draftKey, text, replyTo, attachments, privateReply, editor]);
   useEffect(flushDraft, [draftKey, replyTo, attachments, privateReply, editor]);
+  const handledAttachment = useRef<string | null>(null);
+  useEffect(() => {
+    if (!requestedAttachment || !active || !editor || !restoredOnce.current) return;
+    if (handledAttachment.current === requestedAttachment.id) return;
+    handledAttachment.current = requestedAttachment.id;
+    onAttachmentHandled?.(requestedAttachment.id);
+    const { artifact } = requestedAttachment;
+    if (!validArtifact(artifact.url)) return;
+    if (
+      !attachmentValues.current.some(
+        (value) => value.id === artifact.id || value.artifact?.id === artifact.id,
+      )
+    ) {
+      updateAttachments([
+        ...attachmentValues.current,
+        { ...artifact, artifact, state: 'checking' },
+      ]);
+      void renewAttachments([artifact.id]);
+    }
+    focus();
+  }, [requestedAttachment, active, editor]);
   useEffect(() => {
     const receive = (event: Event) => {
+      if (!active && window.location.pathname !== '/artifacts') return;
       const item = (event as CustomEvent<ImagePreview>).detail;
       if (!item || !validArtifact(item.url)) return;
       const artifact = artifactFromPreview(item);
@@ -358,7 +419,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     };
     window.addEventListener('nod:attach-artifact', receive);
     return () => window.removeEventListener('nod:attach-artifact', receive);
-  }, [editor]);
+  }, [editor, active]);
   useEffect(() => {
     mounted.current = true;
     const refresh = () => void renewAttachments();
@@ -749,6 +810,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     upload: (files, method) => void upload(files, method),
   };
   useEffect(() => {
+    if (!active) return;
     const drop = (event: DragEvent) => {
       if (
         event.defaultPrevented ||
@@ -776,7 +838,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
       window.removeEventListener('drop', drop);
       window.removeEventListener('dragover', over);
     };
-  }, [editor]);
+  }, [editor, active]);
   const pendingUploads = attachments.filter((item) => item.state !== 'ready').length;
   const images = useMemo(
     () =>
@@ -1115,13 +1177,14 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                     </button>
                   </Tooltip>
                   {uploading && (
-                    <span
+                    <Progress.Root
+                      render={<span />}
                       className={`composer-file-progress${item.state === 'queued' ? ' is-queued' : ''}`}
-                      role="progressbar"
                       aria-label={`${item.state === 'queued' ? 'Waiting to upload' : 'Uploading'} ${item.name}`}
+                      value={null}
                     >
-                      <span />
-                    </span>
+                      <span className="composer-file-progress-bar" />
+                    </Progress.Root>
                   )}
                 </div>
               );

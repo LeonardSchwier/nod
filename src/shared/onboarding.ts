@@ -108,7 +108,8 @@ export type SuggestedTask = {
   kind?: 'now' | 'ongoing';
   daily?: boolean;
   pitch?: string;
-  origin?: 'learned' | 'common' | 'fixed';
+  request?: string;
+  origin?: 'learned' | 'common' | 'fixed' | 'helper';
 };
 export type TaskSuggestions = {
   intro: string;

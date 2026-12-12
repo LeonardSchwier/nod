@@ -82,7 +82,48 @@ export const analyticsMemoryOperation = z.enum([
   'skill',
   'brief',
 ]);
+export const skillRefusals = [
+  'invalid_link',
+  'link_not_sent',
+  'fetch_unavailable',
+  'fetch_failed',
+  'empty',
+  'missing_name',
+  'missing_description',
+  'no_steps',
+  'too_long',
+  'unsupported_text',
+  'secret',
+  'hidden_order',
+  'name_taken',
+  'already_added',
+  'limit_reached',
+  'changed_during_review',
+  'draft_expired',
+  'not_found',
+  'up_to_date',
+  'source_gone',
+  'no_source',
+  'renamed',
+  'owner_edited',
+  'memory_off',
+  'nothing_reusable',
+  'prepare_failed',
+] as const;
+export type SkillRefusal = (typeof skillRefusals)[number];
+const skillType = z.enum(['learned', 'added']);
+const skillSource = z.enum(['paste', 'file', 'link', 'chat', 'nod']);
+const skillChat = z.enum(['nod', 'bot']);
 const analyticsModel = z.string().regex(/^[a-z0-9][a-z0-9._:/-]{0,119}$/);
+export const modelSignInReasons = [
+  'callback_server_failed',
+  'claude_cli_missing',
+  'claude_cli_outdated',
+  'claude_logged_out',
+  'claude_login_incomplete',
+  'claude_metered_login',
+  'timeout',
+] as const;
 const modelConnectionProperties = z.object({
   provider: z.enum(modelProviders),
   method: z.enum(['api_key', 'subscription', 'oauth']),
@@ -176,6 +217,7 @@ export const analyticsEvent = z.discriminatedUnion('event', [
               'facts',
               'compare',
               'draft',
+              'pass',
             ]),
             count: z.literal(1),
           })
@@ -276,7 +318,14 @@ export const analyticsEvent = z.discriminatedUnion('event', [
             .optional(),
           waiting_reason: z.enum(['question', 'approval', 'credentials']).optional(),
           failure_reason: z
-            .enum(['spending_limit', 'model', 'offline', 'connection_service', 'unknown'])
+            .enum([
+              'spending_limit',
+              'preparation_limit',
+              'model',
+              'offline',
+              'connection_service',
+              'unknown',
+            ])
             .optional(),
           failure_class: z
             .enum([
@@ -334,7 +383,6 @@ export const analyticsEvent = z.discriminatedUnion('event', [
             'model_selection',
             'model_effort',
             'model_route_schedule',
-            'model_route_background',
             'schedule_model',
             'task_model',
           ]),
@@ -505,8 +553,62 @@ export const analyticsEvent = z.discriminatedUnion('event', [
       properties: z
         .object({
           kind: z.enum(['note', 'skill']),
-          operation: z.enum(['save', 'forget', 'archive', 'clear']),
+          operation: z.enum(['create', 'save', 'forget', 'archive', 'clear']),
           actor: z.enum(['owner', 'agent', 'background']),
+          skill_type: skillType.optional(),
+          skill_source: skillSource.optional(),
+          skill_change: z.enum(['new', 'update']).optional(),
+          chat: skillChat.optional(),
+        })
+        .strict()
+        .refine(
+          ({ kind, skill_type, skill_source, skill_change, chat }) =>
+            (kind === 'skill' || skill_type === undefined) &&
+            (skill_type === 'added' || skill_source === undefined) &&
+            (skill_type === 'learned' || (skill_change === undefined && chat === undefined)),
+          {
+            message:
+              'Only a skill has a type, only an added skill has a source, and only a learned skill has a change and a chat.',
+          },
+        ),
+    })
+    .strict(),
+  z
+    .object({
+      event: z.literal('skill_read'),
+      properties: z.object({ skill_type: skillType, chat: skillChat }).strict(),
+    })
+    .strict(),
+  z
+    .object({
+      event: z.literal('skill_refused'),
+      properties: z
+        .object({
+          skill_type: skillType,
+          actor: z.enum(['owner', 'agent', 'background']),
+          reason: z.enum(skillRefusals),
+        })
+        .strict(),
+    })
+    .strict(),
+  z
+    .object({
+      event: z.literal('skill_update_checked'),
+      properties: z
+        .object({
+          actor: z.enum(['owner', 'agent']),
+          outcome: z.enum([
+            'changed',
+            'up_to_date',
+            'source_gone',
+            'no_source',
+            'renamed',
+            'not_found',
+            'fetch_failed',
+            'refused',
+            'failed',
+          ]),
+          skill_source: skillSource.optional(),
         })
         .strict(),
     })
@@ -593,7 +695,11 @@ export const analyticsEvent = z.discriminatedUnion('event', [
     .object({
       event: z.literal('model_connection_changed'),
       properties: modelConnectionProperties
-        .extend({ status: z.enum(['connected', 'disconnected', 'failed']) })
+        .extend({
+          status: z.enum(['connected', 'disconnected', 'failed']),
+          reason: z.enum([...modelSignInReasons, 'other']).optional(),
+          phase: z.enum(['start', 'waiting', 'completing']).optional(),
+        })
         .strict(),
     })
     .strict(),

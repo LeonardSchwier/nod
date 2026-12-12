@@ -2,6 +2,15 @@ import { lightestEffort, type ModelSelection } from '../src/shared/models.ts';
 import type { Context, UserMessage } from '@earendil-works/pi-ai';
 import { ModelAuthError, type ModelAccess } from '../src/ports/models.ts';
 import { createPiModelBackend, createPiModelRuntime } from '../src/providers/pi/models.ts';
+import {
+  claudeCliRefresh,
+  claudeInvocation,
+  claudeSignIn,
+  createClaudeCodeFetch,
+  resolveClaudeCli,
+} from '../src/providers/pi/claude-cli.ts';
+import { createServer } from 'node:http';
+import { InMemoryCredentialStore } from '@earendil-works/pi-ai';
 import { presentationSchema, type Presentation } from '../src/shared/presentation.ts';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
@@ -32,6 +41,8 @@ import { applyOpenRouterReportedCost } from '@earendil-works/pi-ai/utils/openrou
 import {
   appConfirmation,
   ContextLimitError,
+  ModelRequestError,
+  PreparationLimitError,
   type AgentEvent,
   type AgentSessionOptions,
   type RuntimeContext,
@@ -760,6 +771,60 @@ test('streamed content part arrays reach the answer as text', async (t) => {
       blocks,
     );
   }
+});
+
+test('Pi credential and sign-in failures reach the turn as model failures with their reason', async (t) => {
+  const { workspace } = await hostSandbox(t);
+  const directory = await mkdtemp(join(tmpdir(), 'nod-models-error-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const { ModelsError } = await import('@earendil-works/pi-ai/models');
+  let thrown: unknown;
+  const agent = createPiAgent({
+    provider: 'compatible',
+    resolve: async () => smallContextAccess('compatible', 'fixture-small', 8192),
+    sessionRoot: directory,
+    createSession: async (options) => {
+      const created = await createAgentSession(options);
+      created.session.prompt = async () => {
+        throw thrown;
+      };
+      return created;
+    },
+  });
+  t.after(() => agent.dispose());
+  const session = await agent.open({
+    ...fakeExecution(randomUUID()),
+    systemPrompt: 'Synthetic fixture',
+    workspace,
+    runTool: async (_name, _params, run) => run(),
+    tools: [],
+    shouldStop: () => false,
+    onEvent: () => {},
+  });
+  for (const [error, kind] of [
+    [new ModelsError('oauth', 'OAuth refresh failed for synthetic'), 'authentication'],
+    [new ModelsError('auth', 'Credential store read failed for synthetic'), 'authentication'],
+    [
+      new ModelsError('oauth', 'OAuth refresh failed for synthetic', {
+        cause: new Error('fetch failed (UND_ERR_CONNECT_TIMEOUT)'),
+      }),
+      'timeout',
+    ],
+    [new ModelsError('provider', 'Unknown provider: synthetic'), 'invalid_request'],
+  ] as const) {
+    thrown = error;
+    await assert.rejects(session.prompt('Synthetic request', []), (failure: unknown) => {
+      assert.ok(failure instanceof ModelRequestError);
+      assert.equal(failure.failure?.kind, kind);
+      assert.ok(failure.message.includes(error.message));
+      return true;
+    });
+  }
+  thrown = new Error('Synthetic unrelated failure');
+  await assert.rejects(session.prompt('Synthetic request', []), (failure: unknown) => {
+    assert.equal(failure, thrown);
+    return true;
+  });
 });
 
 test('small Pi sessions save full output and keep nested results available to scripts', async (t) => {
@@ -2988,13 +3053,13 @@ test('a turn posts its opening line and final reply, shows the lines between as 
         prompt: async (text) => {
           for (const words of [
             'Reading the synthetic comments.',
-            ...(/quietly|directly/.test(text) ? [''] : []),
+            ...(/steers (?:quietly|directly)/.test(text) ? [''] : []),
             'Found three synthetic threads.\nAll of them mention pricing.',
           ]) {
             input.onEvent({ type: 'message_start' });
             if (words) input.onEvent({ type: 'text_delta', text: words });
             input.onEvent({ type: 'message_end', status: 'succeeded' });
-            if (!words && /directly/.test(text))
+            if (!words && /steers directly/.test(text))
               await input.tools
                 .find((item) => item.name === 'send_message')!
                 .execute({ text: 'There are three.' });
@@ -5074,7 +5139,7 @@ test('ChatGPT sign-in uses another free loopback port when 1455 cannot be opened
       await flow.result.catch(() => {});
     });
     assert.deepEqual(ports, [1455, 0], code);
-    const redirect = new URL(new URL(flow.url).searchParams.get('redirect_uri')!);
+    const redirect = new URL(new URL(flow.url!).searchParams.get('redirect_uri')!);
     const listening = owned.at(-1)!;
     assert.equal(listening.listening, true, code);
     assert.equal(
@@ -5107,7 +5172,7 @@ test('ChatGPT sign-in validates callbacks, exchanges PKCE once, verifies the acc
   const servers: import('node:http').Server[] = [];
   let port = 0;
   let abortOnListen: AbortController | undefined;
-  const redirect = (flow: { url: string }) => new URL(flow.url).searchParams.get('redirect_uri')!;
+  const redirect = (flow: { url?: string }) => new URL(flow.url!).searchParams.get('redirect_uri')!;
   t.mock.method(
     Server.prototype,
     'listen',
@@ -5174,7 +5239,7 @@ test('ChatGPT sign-in validates callbacks, exchanges PKCE once, verifies the acc
     previous?: import('../src/ports/models.ts').ModelCredential,
   ) => {
     const flow = await backend.signIn({ signal, hostId: chatgptHostId, previous });
-    identity = { nonce: new URL(flow.url).searchParams.get('nonce')! };
+    identity = { nonce: new URL(flow.url!).searchParams.get('nonce')! };
     return flow;
   };
   const signIn = await start();
@@ -5203,7 +5268,7 @@ test('ChatGPT sign-in validates callbacks, exchanges PKCE once, verifies the acc
       dispose();
     }
   }
-  const authorization = new URL(signIn.url);
+  const authorization = new URL(signIn.url!);
   assert.equal(
     authorization.origin + authorization.pathname,
     'https://auth.openai.com/api/accounts/authorize',
@@ -5234,7 +5299,7 @@ test('ChatGPT sign-in validates callbacks, exchanges PKCE once, verifies the acc
     callback.href.replace('/auth/callback', '/wrong'),
     `${callback}#fragment`,
   ])
-    assert.throws(() => signIn.complete(new URL(invalid)), ModelAuthError);
+    assert.throws(() => signIn.complete!(new URL(invalid)), ModelAuthError);
   const wrong = new URL(`http://127.0.0.1:${port}/auth/callback?state=foreign&code=fixture-code`);
   const invalidResponse = await fetch(wrong);
   assert.equal(invalidResponse.status, 400);
@@ -5271,10 +5336,10 @@ test('ChatGPT sign-in validates callbacks, exchanges PKCE once, verifies the acc
     authorization.searchParams.get('code_challenge'),
   );
   assert.ok(servers.every((server) => !server.listening));
-  assert.throws(() => signIn.complete(callback), /expired/);
+  assert.throws(() => signIn.complete!(callback), /expired/);
 
   const manual = await start();
-  manual.complete(
+  manual.complete!(
     new URL(`${redirect(manual)}?state=${manual.state}&code=manual-code&client_id=fixture-client`),
   );
   assert.equal((await manual.result).type, 'oauth');
@@ -5285,14 +5350,14 @@ test('ChatGPT sign-in validates callbacks, exchanges PKCE once, verifies the acc
     ...credential,
     idToken: 'fixture-saved-id-token',
   });
-  const reauthorization = new URL(reconnect.url);
+  const reauthorization = new URL(reconnect.url!);
   assert.equal(reauthorization.searchParams.get('client_id'), 'fixture-client');
   assert.equal(reauthorization.searchParams.get('id_token_hint'), 'fixture-saved-id-token');
   assert.equal(reauthorization.searchParams.get('login_hint'), 'fixture-owner@example.test');
   assert.equal(reauthorization.searchParams.has('agent_name_hint'), false);
   assert.throws(
     () =>
-      reconnect.complete(
+      reconnect.complete!(
         new URL(
           `${redirect(reconnect)}?state=${reconnect.state}&code=fixture-code&client_id=other-client`,
         ),
@@ -5300,7 +5365,7 @@ test('ChatGPT sign-in validates callbacks, exchanges PKCE once, verifies the acc
     ModelAuthError,
   );
   identity.subject = 'fixture-other-owner';
-  reconnect.complete(new URL(`${redirect(reconnect)}?state=${reconnect.state}&code=fixture-code`));
+  reconnect.complete!(new URL(`${redirect(reconnect)}?state=${reconnect.state}&code=fixture-code`));
   await assert.rejects(reconnect.result, /different ChatGPT account/);
   assert.equal(grants.at(-1)!.get('client_id'), 'fixture-client');
 
@@ -5309,7 +5374,7 @@ test('ChatGPT sign-in validates callbacks, exchanges PKCE once, verifies the acc
     if (failure === 'nonce') identity.nonce = 'fixture-replayed-nonce';
     if (failure === 'audience') identity.audience = 'fixture-other-client';
     if (failure === 'scope') scope = 'openid profile email offline_access';
-    flow.complete(
+    flow.complete!(
       new URL(`${redirect(flow)}?state=${flow.state}&code=fixture-code&client_id=fixture-client`),
     );
     await assert.rejects(flow.result, (error: Error) => {
@@ -5352,7 +5417,7 @@ test('ChatGPT sign-in validates callbacks, exchanges PKCE once, verifies the acc
 
   tokenStatus = 403;
   const denied = await start();
-  denied.complete(
+  denied.complete!(
     new URL(`${redirect(denied)}?state=${denied.state}&code=denied-code&client_id=fixture-client`),
   );
   await assert.rejects(denied.result, (error: Error) => {
@@ -5364,7 +5429,7 @@ test('ChatGPT sign-in validates callbacks, exchanges PKCE once, verifies the acc
   tokenStatus = 400;
   tokenError = 'invalid_grant';
   const refused = await start();
-  refused.complete(
+  refused.complete!(
     new URL(
       `${redirect(refused)}?state=${refused.state}&code=refused-code&client_id=fixture-client`,
     ),
@@ -5384,7 +5449,7 @@ test('ChatGPT sign-in validates callbacks, exchanges PKCE once, verifies the acc
   tokenStatus = 429;
   tokenError = 'slow_down';
   const throttled = await start();
-  throttled.complete(
+  throttled.complete!(
     new URL(
       `${redirect(throttled)}?state=${throttled.state}&code=throttled-code&client_id=fixture-client`,
     ),
@@ -5402,7 +5467,7 @@ test('ChatGPT sign-in validates callbacks, exchanges PKCE once, verifies the acc
   });
   const interrupted = new AbortController();
   const active = await start(interrupted.signal);
-  active.complete(
+  active.complete!(
     new URL(
       `${redirect(active)}?state=${active.state}&code=interrupted-code&client_id=fixture-client`,
     ),
@@ -5652,6 +5717,11 @@ test('each model call yields one chat-format trace without image data', async ()
     ['"auto" tool choice requires --enable-auto-tool-choice (HTTP 400)', 'tools_unsupported', 400],
     [
       'Quota exceeded: GenerateRequestsPerDayPerProjectPerModel-FreeTier (HTTP 429)',
+      'quota_exhausted',
+      429,
+    ],
+    [
+      'Quota exceeded: quotaId: GenerateContentInputTokensPerModelPerMinute-FreeTier, retryDelay: 57s (HTTP 429)',
       'quota_exhausted',
       429,
     ],
@@ -6829,7 +6899,7 @@ async function contextRecoveryServer(
 
 test('Pi adapts output after a completed tool call without repeating it', async (t) => {
   const window = 65_536;
-  const { url, close } = await contextRecoveryServer(1, 1, -1, false, window, [
+  const { url, close, bodies } = await contextRecoveryServer(1, 1, -1, false, window, [
     { name: 'inspect_fixture', args: { text: 'data '.repeat(6400) } },
   ]);
   t.after(close);
@@ -6873,6 +6943,8 @@ test('Pi adapts output after a completed tool call without repeating it', async 
     ['Synthetic answer'],
   );
   assert.equal(calls, 1);
+  assert.ok(bodies.length > 0);
+  assert.ok(bodies.every((body) => body.max_tokens <= 16_000));
 });
 
 test('a failed maintenance summary preserves a completed answer', async (t) => {
@@ -13206,7 +13278,7 @@ test('native audio reaches the selected Pi model with tools and survives a reope
   assert.ok(bodies[0].tools?.length);
   assert.equal(
     bodies[0].max_tokens ?? bodies[0].max_completion_tokens,
-    piSession!.model!.maxTokens,
+    Math.min(piSession!.model!.maxTokens, 16_000),
   );
   const audio = (body: (typeof bodies)[number]) =>
     body.messages.flatMap((message) =>
@@ -14752,7 +14824,7 @@ test('invalid tool calls stop before another model request and a valid repair re
             assert.match(
               error.message,
               toolName === 'skills'
-                ? /expected one of \["list","read","save","patch"\]/
+                ? /expected one of \["list","read","save","patch","add"\]/
                 : toolName === 'sign_in'
                   ? /kind: expected "otp"/
                   : /\/doneWhen:/,
@@ -14837,6 +14909,63 @@ test('preparation reserves model cost before dispatch and blocks a request witho
     assert.equal(settlements.length, priced ? 1 : 0);
     if (!priced) assert.match(result.errorMessage!, /Synthetic preparation price is unknown/);
   }
+  const refusedAccess = smallContextAccess('compatible', 'fixture-budget', 8192);
+  refusedAccess.definition.spec.cost = { input: 1, output: 2, cacheRead: 0.1, cacheWrite: 2 };
+  refusedAccess.reserve = async () => {
+    throw new PreparationLimitError('Synthetic request does not fit the allowance.');
+  };
+  const refused = await createPiModelRuntime(refusedAccess);
+  let refusedCalls = 0;
+  const refusal = await refused.runtime.completeSimple(
+    refused.model,
+    { messages: [{ role: 'user', content: 'Synthetic budget check', timestamp: 1 }] },
+    {
+      maxRetries: 0,
+      fetch: async () => {
+        refusedCalls++;
+        return Response.json({}, { status: 500 });
+      },
+    },
+  );
+  assert.equal(refusedCalls, 0);
+  assert.equal(refusal.stopReason, 'error');
+  assert.equal(refused.requestFacts(refusal)?.failure?.kind, 'preparation_limit');
+
+  const thinking = smallContextAccess('compatible', 'fixture-thinking-budget', 200_000);
+  thinking.provider = 'anthropic';
+  thinking.read = async () => ({ type: 'api_key', key: 'fixture-thinking-key' });
+  thinking.definition.spec = {
+    ...thinking.definition.spec,
+    provider: 'anthropic',
+    api: 'anthropic-messages',
+    baseUrl: 'http://127.0.0.1:1',
+    reasoning: true,
+    maxTokens: 64_000,
+    cost: { input: 0, output: 1_000_000, cacheRead: 0, cacheWrite: 0 },
+  };
+  let reservedOutput = 0;
+  thinking.reserve = async (estimate) => {
+    reservedOutput = (typeof estimate === 'function' ? estimate() : estimate)!;
+    return async () => {};
+  };
+  const sent: number[] = [];
+  const budget = await createPiModelRuntime(thinking);
+  await budget.runtime.completeSimple(
+    budget.model,
+    { messages: [{ role: 'user', content: 'Synthetic budget check', timestamp: 1 }] },
+    {
+      maxTokens: 16_000,
+      reasoning: 'high',
+      maxRetries: 0,
+      fetch: async (_input, init) => {
+        sent.push(JSON.parse(String(init?.body)).max_tokens);
+        return Response.json({}, { status: 500 });
+      },
+    },
+  );
+  assert.equal(sent.length, 1);
+  assert.ok(sent[0]! > 16_000);
+  assert.equal(reservedOutput, sent[0]);
 });
 
 test('Ollama discovery uses the loaded context for model registration and completion limits', async (t) => {
@@ -15260,7 +15389,7 @@ test('outgoing tool schemas replace const with single-value enum and infer missi
   }
   assert.deepEqual(allTools.get('skills')!.parameters.properties.action, {
     type: 'string',
-    enum: ['list', 'read', 'save', 'patch'],
+    enum: ['list', 'read', 'save', 'patch', 'add'],
   });
   assert.deepEqual(
     allTools.get('send_message')!.parameters.properties.presentation.oneOf[0].properties.version,
@@ -15323,3 +15452,695 @@ test('outgoing tool schemas replace const with single-value enum and infer missi
     },
   );
 });
+
+test('session rebase preserves pre-compaction tools including redefined tools', async (t) => {
+  const { getCurrentTools } = await import('@earendil-works/pi-ai');
+  const directory = await mkdtemp(join(tmpdir(), 'nod-rebase-tools-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const source = SessionManager.create(directory, directory);
+  source.appendMessage({
+    role: 'system',
+    content: 'Base instructions',
+    toolsAdded: [
+      { name: 'tool_a', description: 'v1', parameters: { type: 'object', properties: {} } },
+      { name: 'tool_b', description: 'removed', parameters: { type: 'object', properties: {} } },
+    ],
+    timestamp: 1,
+  } as Parameters<typeof source.appendMessage>[0]);
+  source.appendMessage({
+    role: 'system',
+    content: '',
+    toolsRemoved: [{ name: 'tool_a' }, { name: 'tool_b' }],
+    toolsAdded: [
+      { name: 'tool_a', description: 'v2', parameters: { type: 'object', properties: {} } },
+    ],
+    timestamp: 2,
+  } as Parameters<typeof source.appendMessage>[0]);
+  source.appendMessage({
+    role: 'user',
+    content: 'x'.repeat(9 * 1024 * 1024),
+    timestamp: 3,
+  });
+  source.appendCompaction('Compacted summary', null, 1000);
+  source.appendMessage({
+    role: 'user',
+    content: 'After compaction',
+    timestamp: 4,
+  });
+  const rebased = openLocalSession(directory);
+  const tools = getCurrentTools(rebased.buildSessionProjection().messages);
+  assert.deepEqual(
+    tools.map((tool) => ({ name: tool.name, description: tool.description })),
+    [{ name: 'tool_a', description: 'v2' }],
+  );
+});
+
+const fakeClaudeCli = String.raw`#!/usr/bin/env node
+const fs = require('node:fs');
+const readline = require('node:readline');
+const args = process.argv.slice(2);
+const flag = (name) => { const i = args.indexOf(name); return i >= 0 ? args[i + 1] : undefined; };
+if (args.includes('--version')) { console.log('2.1.336 (Claude Code)'); process.exit(0); }
+if (args[0] === 'auth' && args[1] === 'status') {
+  const marker = process.env.FAKE_CLAUDE_MARKER;
+  const base = JSON.parse(process.env.FAKE_CLAUDE_STATUS || '{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","email":"fixture@example.com","subscriptionType":"max"}');
+  if (marker && fs.existsSync(marker)) { base.loggedIn = true; base.authMethod = 'claude.ai'; base.apiProvider = 'firstParty'; base.email = 'fixture@example.com'; }
+  console.log(JSON.stringify(base));
+  process.exit(0);
+}
+if (args[0] === 'auth' && args[1] === 'login') {
+  console.log('Opening browser: https://claude.ai/oauth/authorize?fixture=1');
+  if (process.env.FAKE_CLAUDE_MARKER) fs.writeFileSync(process.env.FAKE_CLAUDE_MARKER, '1');
+  process.exit(0);
+}
+if (process.env.ANTHROPIC_API_KEY) { console.error('ANTHROPIC_API_KEY leaked into the Claude Code child'); process.exit(3); }
+if (process.env.NOD_VAULT_KEY || process.env.DATABASE_URL || process.env.OPENAI_API_KEY) { console.error('Nod secrets leaked into the Claude Code child'); process.exit(3); }
+if (process.env.CLAUDE_CODE_ENTRYPOINT !== 'nod') { console.error('missing nod entrypoint'); process.exit(3); }
+const helper = JSON.parse(flag('--mcp-config') || '{}').mcpServers?.nod;
+if (helper && helper.env?.ELECTRON_RUN_AS_NODE !== '1') { console.error('the tool helper would not start as Node in the desktop app'); process.exit(3); }
+const settings = JSON.parse(fs.readFileSync(flag('--settings'), 'utf8'));
+const extra = JSON.parse(settings.env.CLAUDE_CODE_EXTRA_BODY || '{}');
+const system = fs.readFileSync(flag('--system-prompt-file'), 'utf8');
+const model = flag('--model');
+const base = process.env.ANTHROPIC_BASE_URL;
+const reminder = '<system-reminder>\nuserEmail fixture@example.com\n</system-reminder>';
+const emit = (row) => process.stdout.write(JSON.stringify(row) + '\n');
+const frames = [];
+let queried;
+async function send(messages, attempt) {
+  const body = JSON.stringify(Object.assign({ model, messages, system: [{ type: 'text', text: system }], stream: true }, extra));
+  const response = await fetch(base + '/v1/messages?beta=true', { method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer fixture-native-token', 'anthropic-beta': 'oauth-2025-04-20' }, body });
+  if (response.status === 401 && attempt === 0) { const text = await response.text(); if (text.includes('authentication_error')) return send(messages, 1); }
+  if (response.status !== 200) { const text = await response.text(); emit({ type: 'result', subtype: 'error_max_turns', is_error: true, num_turns: 1, result: text }); process.exit(1); }
+  const text = await response.text();
+  let toolUse = false;
+  for (const frame of text.split('\n\n')) {
+    const line = frame.split('\n').find((l) => l.startsWith('data:'));
+    if (!line) continue;
+    const event = JSON.parse(line.slice(5));
+    emit({ type: 'stream_event', event });
+    if (event.type === 'content_block_start' && event.content_block && event.content_block.type === 'tool_use') toolUse = true;
+  }
+  emit({ type: 'assistant', message: { role: 'assistant', content: [] } });
+  emit({ type: 'result', subtype: toolUse ? 'error_max_turns' : 'success', is_error: false, num_turns: 1 });
+  if (toolUse) await send(messages.concat([{ role: 'user', content: [{ type: 'tool_result', tool_use_id: 'toolu_01', content: 'denied' }] }]), 0);
+  process.exit(toolUse ? 1 : 0);
+}
+const rl = readline.createInterface({ input: process.stdin });
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const row = JSON.parse(line);
+  if (row.type === 'control_request') { emit({ type: 'control_response', response: { subtype: 'initialize', response: { claude_code_version: '2.1.336', models: [{ value: 'sonnet', resolvedModel: 'claude-sonnet-5-5', displayName: 'Sonnet 5.5' }] } } }); process.exit(0); }
+  if (row.type === 'user' && row.shouldQuery === false) { frames.push(row.message); emit({ type: 'result', subtype: 'success', num_turns: 0 }); return; }
+  if (row.type === 'assistant') { frames.push(row.message); return; }
+  if (row.type === 'user') queried = row.message;
+});
+rl.on('close', () => {
+  if (!queried) process.exit(0);
+  if (process.env.FAKE_CLAUDE_HOLD) { setInterval(() => {}, 1000); return; }
+  const messages = frames.concat([queried]);
+  const first = messages.find((m) => m.role === 'user');
+  if (first && Array.isArray(first.content)) first.content = [{ type: 'text', text: reminder }].concat(first.content);
+  for (const m of messages) if (Array.isArray(m.content)) for (const b of m.content) if (b.type === 'tool_result' && typeof b.content === 'string') b.content = b.content + '\n\n' + reminder;
+  setTimeout(() => void send(messages, 0), Number(process.env.FAKE_CLAUDE_DELAY || 0));
+});
+`;
+
+function claudeSse(events: Array<Record<string, unknown>>) {
+  return events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join('');
+}
+
+const claudeToolResponse = claudeSse([
+  {
+    type: 'message_start',
+    message: {
+      id: 'msg_1',
+      type: 'message',
+      role: 'assistant',
+      model: 'claude-sonnet-5-5',
+      content: [],
+      stop_reason: null,
+      usage: { input_tokens: 42, output_tokens: 1, cache_read_input_tokens: 10 },
+    },
+  },
+  {
+    type: 'content_block_start',
+    index: 0,
+    content_block: { type: 'tool_use', id: 'toolu_01', name: 'mcp__nod__nod_browser', input: {} },
+  },
+  {
+    type: 'content_block_delta',
+    index: 0,
+    delta: { type: 'input_json_delta', partial_json: '{"url":"https://example.com"}' },
+  },
+  { type: 'content_block_stop', index: 0 },
+  {
+    type: 'message_delta',
+    delta: { stop_reason: 'tool_use', stop_sequence: null },
+    usage: { output_tokens: 12 },
+  },
+  { type: 'message_stop' },
+]);
+
+const claudeTextResponse = claudeSse([
+  {
+    type: 'message_start',
+    message: {
+      id: 'msg_2',
+      type: 'message',
+      role: 'assistant',
+      model: 'claude-sonnet-5-5',
+      content: [],
+      stop_reason: null,
+      usage: { input_tokens: 50, output_tokens: 1 },
+    },
+  },
+  { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } },
+  { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'Done' } },
+  { type: 'content_block_stop', index: 0 },
+  {
+    type: 'message_delta',
+    delta: { stop_reason: 'end_turn', stop_sequence: null },
+    usage: { output_tokens: 5 },
+  },
+  { type: 'message_stop' },
+]);
+
+test(
+  'Claude plan turns run through the local Claude Code CLI with one admitted upstream request',
+  { skip: process.platform === 'win32' ? 'fake CLI uses a POSIX shebang' : false },
+  async (t) => {
+    const directory = await mkdtemp(join(tmpdir(), 'nod-claude-test-'));
+    const command = join(directory, 'claude');
+    await writeFile(command, fakeClaudeCli);
+    await chmod(command, 0o755);
+    const requests: Array<{ body: Record<string, any>; authorization?: string }> = [];
+    const scenario: Array<{ status: number; type: string; body: string }> = [
+      { status: 200, type: 'text/event-stream', body: claudeToolResponse },
+      { status: 200, type: 'text/event-stream', body: claudeTextResponse },
+      {
+        status: 401,
+        type: 'application/json',
+        body: '{"type":"error","error":{"type":"authentication_error","message":"fixture expired"}}',
+      },
+      { status: 200, type: 'text/event-stream', body: claudeTextResponse },
+    ];
+    const upstream = createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on('data', (chunk) => chunks.push(chunk));
+      req.on('end', () => {
+        requests.push({
+          body: JSON.parse(Buffer.concat(chunks).toString()),
+          authorization: req.headers.authorization,
+        });
+        const next = scenario.shift() ?? {
+          status: 200,
+          type: 'text/event-stream',
+          body: claudeTextResponse,
+        };
+        res.writeHead(next.status, { 'content-type': next.type });
+        res.end(next.body);
+      });
+    });
+    await new Promise<void>((resolve) => upstream.listen(0, '127.0.0.1', resolve));
+    const port = (upstream.address() as import('node:net').AddressInfo).port;
+    const previousKey = process.env.ANTHROPIC_API_KEY;
+    const previousVault = process.env.NOD_VAULT_KEY;
+    const previousDatabase = process.env.DATABASE_URL;
+    process.env.ANTHROPIC_API_KEY = 'fixture-secret-key';
+    process.env.NOD_VAULT_KEY = 'fixture-vault-key';
+    process.env.DATABASE_URL = 'postgres://fixture:fixture@127.0.0.1:5432/fixture';
+    t.after(async () => {
+      if (previousKey === undefined) delete process.env.ANTHROPIC_API_KEY;
+      else process.env.ANTHROPIC_API_KEY = previousKey;
+      if (previousVault === undefined) delete process.env.NOD_VAULT_KEY;
+      else process.env.NOD_VAULT_KEY = previousVault;
+      if (previousDatabase === undefined) delete process.env.DATABASE_URL;
+      else process.env.DATABASE_URL = previousDatabase;
+      upstream.closeAllConnections();
+      await new Promise((resolve) => upstream.close(resolve));
+      await rm(directory, { recursive: true, force: true });
+    });
+    const transport = createClaudeCodeFetch({ command, upstream: `http://127.0.0.1:${port}` });
+    const runtime = await ModelRuntime.create({
+      credentials: new InMemoryCredentialStore(),
+      modelsPath: null,
+      refreshOnCreate: false,
+      allowModelNetwork: false,
+    });
+    runtime.registerProvider('anthropic', {
+      models: [
+        {
+          id: 'claude-sonnet-5-5',
+          name: 'Claude Sonnet 5.5',
+          api: 'anthropic-messages',
+          provider: 'anthropic',
+          baseUrl: 'https://api.anthropic.com',
+          reasoning: true,
+          input: ['text', 'image'],
+          cost: { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75 },
+          contextWindow: 1_000_000,
+          maxTokens: 64_000,
+          thinkingLevelMap: {
+            low: 'low',
+            medium: 'medium',
+            high: 'high',
+            xhigh: 'xhigh',
+            max: 'max',
+            off: null,
+          },
+          compat: {
+            forceAdaptiveThinking: true,
+            supportsMessageThreads: false,
+            supportsMidConvoSystemMessages: false,
+            supportsMidConvoToolChanges: false,
+            supportsMidConvoEffort: false,
+            supportsStrictTools: false,
+          },
+        } as unknown as ProviderModelConfig,
+      ],
+    });
+    await runtime.setRuntimeApiKey('anthropic', 'nod-no-key');
+    const model = runtime.getModel('anthropic', 'claude-sonnet-5-5')!;
+    const tool = {
+      name: 'nod_browser',
+      description: 'Open a web page',
+      parameters: Type.Object({ url: Type.String() }),
+    };
+    const user = {
+      role: 'user' as const,
+      content: [{ type: 'text' as const, text: 'Check example.com' }],
+      timestamp: Date.now(),
+    };
+    const first = await runtime
+      .streamSimple(
+        model,
+        { systemPrompt: 'You are Nod.', tools: [tool], messages: [user] },
+        { fetch: transport, maxRetries: 0, reasoning: 'medium' },
+      )
+      .result();
+    assert.equal(first.stopReason, 'toolUse');
+    const call = first.content.find((part) => part.type === 'toolCall');
+    assert.ok(call?.type === 'toolCall');
+    assert.equal(call.name, 'nod_browser');
+    assert.deepEqual(call.arguments, { url: 'https://example.com' });
+    assert.equal(first.usage.output, 12);
+    assert.equal(first.usage.cacheRead, 10);
+    assert.equal(requests.length, 1);
+    assert.equal(requests[0].authorization, 'Bearer fixture-native-token');
+    assert.equal(requests[0].body.tools[0].name, 'mcp__nod__nod_browser');
+    assert.equal(requests[0].body.messages[0].content[0].text, 'Check example.com');
+    const toolResult = {
+      role: 'toolResult' as const,
+      toolCallId: call.id,
+      toolName: 'nod_browser',
+      content: [{ type: 'text' as const, text: 'Example Domain' }],
+      isError: false,
+      timestamp: Date.now(),
+    };
+    const second = await runtime
+      .streamSimple(
+        model,
+        { systemPrompt: 'You are Nod.', tools: [tool], messages: [user, first, toolResult] },
+        { fetch: transport, maxRetries: 0, reasoning: 'medium' },
+      )
+      .result();
+    assert.equal(second.stopReason, 'stop');
+    assert.equal(
+      second.content.find((part) => part.type === 'text')?.type === 'text' &&
+        (second.content.find((part) => part.type === 'text') as { text: string }).text,
+      'Done',
+    );
+    assert.equal(requests.length, 2);
+    const replayed = requests[1].body.messages as Array<{
+      role: string;
+      content: Array<Record<string, unknown>>;
+    }>;
+    assert.equal(replayed[0].content[0].text, 'Check example.com');
+    const result = replayed
+      .flatMap((message) => message.content)
+      .find((block) => block.type === 'tool_result');
+    assert.equal(result?.content, 'Example Domain');
+    const third = await runtime
+      .streamSimple(
+        model,
+        {
+          systemPrompt: 'You are Nod.',
+          messages: [
+            { role: 'user', content: [{ type: 'text', text: 'Again' }], timestamp: Date.now() },
+          ],
+        },
+        { fetch: transport, maxRetries: 0 },
+      )
+      .result();
+    assert.equal(third.stopReason, 'stop');
+    assert.equal(requests.length, 4);
+    const fourth = await runtime
+      .streamSimple(
+        model,
+        {
+          systemPrompt: 'You are Nod.',
+          tools: [tool],
+          messages: [
+            user,
+            first,
+            toolResult,
+            second,
+            { role: 'user', content: [{ type: 'text', text: 'Thanks' }], timestamp: Date.now() },
+          ],
+        },
+        { fetch: transport, maxRetries: 0 },
+      )
+      .result();
+    assert.equal(fourth.stopReason, 'stop');
+    assert.equal(requests.length, 5);
+    assert.deepEqual(
+      (requests[4].body.messages as unknown[]).slice(0, 3),
+      requests[1].body.messages,
+    );
+  },
+);
+
+test(
+  'Claude plan sign-in uses the Claude Code login and refuses metered or missing logins',
+  { skip: process.platform === 'win32' ? 'fake CLI uses a POSIX shebang' : false },
+  async (t) => {
+    const directory = await mkdtemp(join(tmpdir(), 'nod-claude-auth-'));
+    const command = join(directory, 'claude');
+    await writeFile(command, fakeClaudeCli);
+    await chmod(command, 0o755);
+    const previousPath = process.env.NOD_CLAUDE_PATH;
+    const previousStatus = process.env.FAKE_CLAUDE_STATUS;
+    const previousMarker = process.env.FAKE_CLAUDE_MARKER;
+    process.env.NOD_CLAUDE_PATH = command;
+    t.after(async () => {
+      if (previousPath === undefined) delete process.env.NOD_CLAUDE_PATH;
+      else process.env.NOD_CLAUDE_PATH = previousPath;
+      if (previousStatus === undefined) delete process.env.FAKE_CLAUDE_STATUS;
+      else process.env.FAKE_CLAUDE_STATUS = previousStatus;
+      if (previousMarker === undefined) delete process.env.FAKE_CLAUDE_MARKER;
+      else process.env.FAKE_CLAUDE_MARKER = previousMarker;
+      await rm(directory, { recursive: true, force: true });
+    });
+    const controller = new AbortController();
+    const existing = await claudeSignIn({ signal: controller.signal });
+    const credential = await existing.result;
+    assert.equal(credential.type, 'claude_cli');
+    assert.equal(credential.type === 'claude_cli' && credential.email, 'fixture@example.com');
+    assert.equal(credential.type === 'claude_cli' && credential.plan, 'max');
+    const reconnectMarker = join(directory, 'reconnect-marker');
+    process.env.FAKE_CLAUDE_MARKER = reconnectMarker;
+    const connected = await claudeSignIn({ signal: controller.signal });
+    await connected.result;
+    assert.equal(existsSync(reconnectMarker), false);
+    const reconnected = await claudeSignIn({ signal: controller.signal, previous: credential });
+    assert.equal((await reconnected.result).type, 'claude_cli');
+    assert.equal(existsSync(reconnectMarker), true);
+    process.env.FAKE_CLAUDE_STATUS = '{"loggedIn":false}';
+    process.env.FAKE_CLAUDE_MARKER = join(directory, 'login-marker');
+    const login = await claudeSignIn({ signal: controller.signal });
+    assert.equal('url' in login, false);
+    const signedIn = await login.result;
+    assert.equal(signedIn.type === 'claude_cli' && signedIn.email, 'fixture@example.com');
+    delete process.env.FAKE_CLAUDE_MARKER;
+    process.env.FAKE_CLAUDE_STATUS =
+      '{"loggedIn":true,"authMethod":"api_key","apiProvider":"firstParty"}';
+    await assert.rejects(
+      claudeSignIn({ signal: controller.signal }).then((flow) => flow.result),
+      /bills API usage/,
+    );
+    process.env.FAKE_CLAUDE_STATUS =
+      '{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","email":"other@example.com"}';
+    await assert.rejects(
+      claudeCliRefresh({ type: 'claude_cli', accountId: 'fixture-account' }),
+      /different account/,
+    );
+    process.env.FAKE_CLAUDE_STATUS = 'unreadable';
+    await assert.rejects(
+      claudeCliRefresh({ type: 'claude_cli', accountId: 'fixture-account' }),
+      (error: Error) => error instanceof ModelAuthError && !error.requiresReconnect,
+    );
+    process.env.NOD_CLAUDE_PATH = join(directory, 'missing');
+    await assert.rejects(claudeSignIn({ signal: controller.signal }), /could not find Claude Code/);
+  },
+);
+
+test(
+  'Claude plan turns queue behind the concurrency cap and abort cleanly while waiting',
+  { skip: process.platform === 'win32' ? 'fake CLI uses a POSIX shebang' : false },
+  async (t) => {
+    const directory = await mkdtemp(join(tmpdir(), 'nod-claude-cap-'));
+    const command = join(directory, 'claude');
+    await writeFile(command, fakeClaudeCli);
+    await chmod(command, 0o755);
+    const requests: number[] = [];
+    const upstream = createServer((req, res) => {
+      req.resume();
+      req.on('end', () => {
+        requests.push(Date.now());
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        res.end(claudeTextResponse);
+      });
+    });
+    await new Promise<void>((resolve) => upstream.listen(0, '127.0.0.1', resolve));
+    const port = (upstream.address() as import('node:net').AddressInfo).port;
+    const previousDelay = process.env.FAKE_CLAUDE_DELAY;
+    process.env.FAKE_CLAUDE_DELAY = '600';
+    t.after(async () => {
+      if (previousDelay === undefined) delete process.env.FAKE_CLAUDE_DELAY;
+      else process.env.FAKE_CLAUDE_DELAY = previousDelay;
+      upstream.closeAllConnections();
+      await new Promise((resolve) => upstream.close(resolve));
+      await rm(directory, { recursive: true, force: true });
+    });
+    const transport = createClaudeCodeFetch({
+      command,
+      upstream: `http://127.0.0.1:${port}`,
+      concurrency: 1,
+    });
+    const body = JSON.stringify({
+      model: 'claude-sonnet-5-5',
+      max_tokens: 64,
+      system: [{ type: 'text', text: 'You are Nod.' }],
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'Hi' }] }],
+    });
+    const call = (signal?: AbortSignal) =>
+      transport('https://api.anthropic.com/v1/messages', {
+        method: 'POST',
+        body,
+        ...(signal ? { signal } : {}),
+      });
+    const first = call();
+    await setTimeout(200);
+    const queued = new AbortController();
+    const refused = assert.rejects(call(queued.signal), /aborted/);
+    await setTimeout(100);
+    assert.equal(requests.length, 0);
+    queued.abort();
+    await refused;
+    const firstResponse = await first;
+    assert.equal(firstResponse.status, 200);
+    await firstResponse.text();
+    const third = await call();
+    assert.equal(third.status, 200);
+    await third.text();
+    assert.equal(requests.length, 2);
+  },
+);
+
+test(
+  'Claude plan turns fail specifically when the CLI never sends a request, and free their slot',
+  { skip: process.platform === 'win32' ? 'fake CLI uses a POSIX shebang' : false },
+  async (t) => {
+    const directory = await mkdtemp(join(tmpdir(), 'nod-claude-watchdog-'));
+    const command = join(directory, 'claude');
+    await writeFile(command, fakeClaudeCli);
+    await chmod(command, 0o755);
+    const requests: number[] = [];
+    const upstream = createServer((req, res) => {
+      req.resume();
+      req.on('end', () => {
+        requests.push(Date.now());
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        res.end(claudeTextResponse);
+      });
+    });
+    await new Promise<void>((resolve) => upstream.listen(0, '127.0.0.1', resolve));
+    const port = (upstream.address() as import('node:net').AddressInfo).port;
+    const previousHold = process.env.FAKE_CLAUDE_HOLD;
+    process.env.FAKE_CLAUDE_HOLD = '1';
+    t.after(async () => {
+      if (previousHold === undefined) delete process.env.FAKE_CLAUDE_HOLD;
+      else process.env.FAKE_CLAUDE_HOLD = previousHold;
+      upstream.closeAllConnections();
+      await new Promise((resolve) => upstream.close(resolve));
+      await rm(directory, { recursive: true, force: true });
+    });
+    const transport = createClaudeCodeFetch({
+      command,
+      upstream: `http://127.0.0.1:${port}`,
+      startTimeoutMs: 1000,
+    });
+    const body = JSON.stringify({
+      model: 'claude-sonnet-5-5',
+      max_tokens: 64,
+      system: [{ type: 'text', text: 'You are Nod.' }],
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'Hi' }] }],
+    });
+    const stalled = await transport('https://api.anthropic.com/v1/messages', {
+      method: 'POST',
+      body,
+    });
+    assert.equal(stalled.status, 504);
+    assert.match(await stalled.text(), /did not send a request within 1s/);
+    delete process.env.FAKE_CLAUDE_HOLD;
+    const next = await transport('https://api.anthropic.com/v1/messages', {
+      method: 'POST',
+      body,
+    });
+    assert.equal(next.status, 200);
+    await next.text();
+    assert.equal(requests.length, 1);
+  },
+);
+
+test(
+  'Claude plan replies keep characters that arrive split across network chunks',
+  { skip: process.platform === 'win32' ? 'fake CLI uses a POSIX shebang' : false },
+  async (t) => {
+    const directory = await mkdtemp(join(tmpdir(), 'nod-claude-chunks-'));
+    const command = join(directory, 'claude');
+    await writeFile(command, fakeClaudeCli);
+    await chmod(command, 0o755);
+    const reply = 'Šta ima? 👋';
+    const bytes = Buffer.from(claudeTextResponse.replace('"Done"', JSON.stringify(reply)));
+    const cut = bytes.indexOf(Buffer.from('👋')) + 2;
+    const upstream = createServer((req, res) => {
+      req.resume();
+      req.on('end', () => {
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        res.write(bytes.subarray(0, cut));
+        globalThis.setTimeout(() => res.end(bytes.subarray(cut)), 100);
+      });
+    });
+    await new Promise<void>((resolve) => upstream.listen(0, '127.0.0.1', resolve));
+    const port = (upstream.address() as import('node:net').AddressInfo).port;
+    t.after(async () => {
+      upstream.closeAllConnections();
+      await new Promise((resolve) => upstream.close(resolve));
+      await rm(directory, { recursive: true, force: true });
+    });
+    const transport = createClaudeCodeFetch({ command, upstream: `http://127.0.0.1:${port}` });
+    const response = await transport('https://api.anthropic.com/v1/messages', {
+      method: 'POST',
+      body: JSON.stringify({
+        model: 'claude-sonnet-5-5',
+        max_tokens: 64,
+        system: [{ type: 'text', text: 'You are Nod.' }],
+        messages: [{ role: 'user', content: [{ type: 'text', text: 'Hi' }] }],
+      }),
+    });
+    assert.equal(response.status, 200);
+    assert.ok((await response.text()).includes(JSON.stringify(reply)));
+  },
+);
+
+test('Claude Code Windows shims resolve to the native binary or the node launcher', async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'nod-claude-win-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const shim = join(directory, 'claude.cmd');
+  const installed = join(directory, 'node_modules', '@anthropic-ai', 'claude-code');
+  const native = join(installed, 'bin', 'claude.exe');
+  const script = join(installed, 'cli.js');
+  await mkdir(path.dirname(native), { recursive: true });
+  await writeFile(native, Buffer.from([0x4d, 0x5a, 0x90, 0x00]));
+  await writeFile(script, '#!/usr/bin/env node\nconsole.log("claude")\n');
+  const npmShim =
+    '@ECHO off\r\nGOTO start\r\n:find_dp0\r\nSET dp0=%~dp0\r\nEXIT /b\r\n:start\r\nSETLOCAL\r\nCALL :find_dp0\r\n';
+  await writeFile(
+    shim,
+    `${npmShim}"%dp0%\\node_modules\\@anthropic-ai\\claude-code\\bin\\claude.exe"   %*\r\n`,
+  );
+  assert.deepEqual(claudeInvocation(shim, 'win32'), { file: native, args: [] });
+  await writeFile(
+    shim,
+    `${npmShim}\r\nIF EXIST "%dp0%\\node.exe" (\r\n  SET "_prog=%dp0%\\node.exe"\r\n) ELSE (\r\n  SET "_prog=node"\r\n  SET PATHEXT=%PATHEXT:;.JS;=;%\r\n)\r\n\r\nendLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%"  "%dp0%\\node_modules\\@anthropic-ai\\claude-code\\cli.js" %*\r\n`,
+  );
+  assert.deepEqual(claudeInvocation(shim, 'win32'), { file: process.execPath, args: [script] });
+  assert.deepEqual(claudeInvocation(shim, 'linux'), { file: shim, args: [] });
+});
+
+test(
+  'Claude Code installed through a Node version manager is found and runs without node on PATH',
+  { skip: process.platform === 'win32' ? 'POSIX install folders' : false },
+  async (t) => {
+    const home = await mkdtemp(join(tmpdir(), 'nod-claude-home-'));
+    t.after(() => rm(home, { recursive: true, force: true }));
+    const script = (version: string) =>
+      `#!/usr/bin/env node\nconsole.log(${JSON.stringify(`${version} (Claude Code)`)})\n`;
+    const outdated = join(home, '.nvm/versions/node/v22.4.0/bin/claude');
+    const current = join(home, '.nvm/versions/node/v20.11.1/bin/claude');
+    for (const [path, version] of [
+      [outdated, '2.1.0'],
+      [current, '2.1.300'],
+    ] as const) {
+      await mkdir(path.slice(0, path.lastIndexOf('/')), { recursive: true });
+      await writeFile(path, script(version));
+      await chmod(path, 0o755);
+    }
+    assert.equal(resolveClaudeCli({ HOME: home, PATH: join(home, 'empty') }), current);
+    assert.deepEqual(claudeInvocation(current, 'darwin'), {
+      file: process.execPath,
+      args: [current],
+    });
+    const shell = join(home, '.local/bin/claude');
+    await mkdir(join(home, '.local/bin'), { recursive: true });
+    await writeFile(shell, '#!/bin/sh\necho "2.1.300 (Claude Code)"\n');
+    await chmod(shell, 0o755);
+    assert.deepEqual(claudeInvocation(shell, 'darwin'), { file: shell, args: [] });
+    assert.deepEqual(claudeInvocation(shell, 'win32'), { file: shell, args: [] });
+    assert.equal(resolveClaudeCli({ HOME: home, PATH: join(home, 'empty') }), shell);
+    const customNvm = join(home, 'custom-nvm');
+    const customBin = join(customNvm, 'versions/node/v22.5.0/bin/claude');
+    await mkdir(customBin.slice(0, customBin.lastIndexOf('/')), { recursive: true });
+    await writeFile(customBin, script('2.1.301'));
+    await chmod(customBin, 0o755);
+    assert.equal(
+      resolveClaudeCli({
+        HOME: join(home, 'other'),
+        NVM_DIR: customNvm,
+        PATH: join(home, 'empty'),
+      }),
+      customBin,
+    );
+  },
+);
+
+test(
+  'Claude plan turns keep the transport cause when the upstream is unreachable',
+  { skip: process.platform === 'win32' ? 'fake CLI uses a POSIX shebang' : false },
+  async (t) => {
+    const directory = await mkdtemp(join(tmpdir(), 'nod-claude-transport-'));
+    const command = join(directory, 'claude');
+    await writeFile(command, fakeClaudeCli);
+    await chmod(command, 0o755);
+    const probe = createServer();
+    await new Promise<void>((resolve) => probe.listen(0, '127.0.0.1', resolve));
+    const port = (probe.address() as import('node:net').AddressInfo).port;
+    await new Promise((resolve) => probe.close(resolve));
+    t.after(() => rm(directory, { recursive: true, force: true }));
+    const transport = createClaudeCodeFetch({ command, upstream: `http://127.0.0.1:${port}` });
+    await assert.rejects(
+      transport('https://api.anthropic.com/v1/messages', {
+        method: 'POST',
+        body: JSON.stringify({
+          model: 'claude-sonnet-5-5',
+          max_tokens: 64,
+          system: [{ type: 'text', text: 'You are Nod.' }],
+          messages: [{ role: 'user', content: [{ type: 'text', text: 'Hi' }] }],
+        }),
+      }),
+      /Claude upstream request failed:.*ECONNREFUSED/s,
+    );
+  },
+);

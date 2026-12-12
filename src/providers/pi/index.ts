@@ -40,7 +40,7 @@ import { createTurnFallback, modelKey } from './fallback.ts';
 import { modelContext } from './context.ts';
 import { createContextOutput, toolOutputReference } from './context-output.ts';
 import { audioContext, audioEntries, audioMessage, readsNativeAudio } from './audio.ts';
-import { modelFailure, piModelTrace, recordPiModelCall } from './traces.ts';
+import { modelFailure, modelRequestError, piModelTrace, recordPiModelCall } from './traces.ts';
 import type { ModelTraces } from '../../ports/traces.ts';
 import type { ModelAccess } from '../../ports/models.ts';
 import type { Agent, AgentEvent, AgentToolResult } from '../../ports/agent.ts';
@@ -79,10 +79,23 @@ function isFinalAnswer(signature: string | undefined) {
   }
 }
 
-function thinkingTitles(text: string) {
-  return [...text.matchAll(/(?:^|\n)[ \t]*\*\*([^*\n]{2,80})\*\*[ \t]*(?=\n)/g)].map((match) =>
-    match[1]!.trim(),
+function thinkingLines(text: string, titled: boolean) {
+  const titles = [...text.matchAll(/(?:^|\n)[ \t]*\*\*([^*\n]{2,80})\*\*[ \t]*(?=\n)/g)].map(
+    (match) => match[1]!.trim(),
   );
+  if (titles.length || titled) return { titled: true, lines: titles };
+  const lines = text
+    .split(/\n\s*\n/)
+    .map((paragraph) => {
+      const plain = paragraph
+        .replace(/[*`#>]/g, '')
+        .replace(/\s+/g, ' ')
+        .trim();
+      const sentence = (plain.match(/^.{12,}?[.!?:](?=\s|$)/)?.[0] ?? plain).replace(/:$/, '');
+      return sentence.length > 90 ? `${sentence.slice(0, 89).trimEnd()}…` : sentence;
+    })
+    .filter((sentence) => sentence.length >= 12);
+  return { titled: false, lines };
 }
 
 function resources(
@@ -191,6 +204,7 @@ function toolSchema(schema: unknown) {
 }
 
 const imageStep = 8;
+const observerOutputTokens = 16_000;
 const warmCache = 5 * 60_000;
 const longCache = 55 * 60_000;
 
@@ -862,7 +876,12 @@ export function createPiAgent(options: {
         compaction: budget.compaction,
         transport: 'sse',
         steeringMode: 'all',
-        cacheWarming: input.keepWarm ? 'idle' : 'streaming',
+        cacheWarming:
+          access?.provider === 'anthropic' && access.method === 'subscription'
+            ? 'off'
+            : input.keepWarm
+              ? 'idle'
+              : 'streaming',
         retry,
       });
       const extensionLoader = new DefaultResourceLoader({
@@ -1232,7 +1251,16 @@ export function createPiAgent(options: {
 
       const stream = session.agent.streamFunction;
       session.agent.streamFunction = async (target, context, options) => {
-        const response = await stream(target, context, options);
+        const response = await stream(
+          target,
+          context,
+          input.restricted
+            ? {
+                ...options,
+                maxTokens: Math.min(options?.maxTokens ?? target.maxTokens, observerOutputTokens),
+              }
+            : options,
+        );
         if (compaction) compaction.requests.push(await response.result());
         return response;
       };
@@ -1297,7 +1325,7 @@ export function createPiAgent(options: {
         early.set(call.id, started);
       };
       let textBlock: number | undefined;
-      let thinking = { index: -1, text: '', scanned: 0 };
+      let thinking = { index: -1, text: '', scanned: 0, titled: false };
       let contextExhausted = false;
       let compaction:
         { id: string; started: number; error?: string; requests: AssistantMessage[] } | undefined;
@@ -1377,7 +1405,7 @@ export function createPiAgent(options: {
         }
         if (event.type === 'message_start' && event.message.role === 'assistant') {
           textBlock = undefined;
-          thinking = { index: -1, text: '', scanned: 0 };
+          thinking = { index: -1, text: '', scanned: 0, titled: false };
           input.onEvent({ type: 'message_start' });
         }
         if (event.type === 'turn_start') input.onEvent({ type: 'turn_start' });
@@ -1411,13 +1439,20 @@ export function createPiAgent(options: {
             input.onEvent({ type: 'text_delta', text: update.delta });
           if (update.type === 'thinking_delta' || update.type === 'thinking_end') {
             if (thinking.index !== update.contentIndex)
-              thinking = { index: update.contentIndex, text: '', scanned: 0 };
+              thinking = { index: update.contentIndex, text: '', scanned: 0, titled: false };
             thinking.text =
               update.type === 'thinking_end' ? `${update.content}\n` : thinking.text + update.delta;
-            const end = thinking.text.lastIndexOf('\n') + 1;
-            if (end > thinking.scanned) {
-              for (const title of thinkingTitles(thinking.text.slice(thinking.scanned, end)))
-                input.onEvent({ type: 'thinking', title });
+            const end =
+              update.type === 'thinking_end'
+                ? thinking.text.length
+                : thinking.text.lastIndexOf('\n\n') + 2;
+            if (end > thinking.scanned + 1) {
+              const next = thinkingLines(
+                thinking.text.slice(thinking.scanned, end),
+                thinking.titled,
+              );
+              thinking.titled = next.titled;
+              for (const title of next.lines) input.onEvent({ type: 'thinking', title });
               thinking.scanned = end;
             }
           }
@@ -1433,7 +1468,13 @@ export function createPiAgent(options: {
             tokenRateLimit.test(event.message.errorMessage ?? '')
           )
             settings.applyOverrides({ compaction: { enabled: false } });
-          else if (overflow || isRecoverableLength(event.message, model.maxTokens)) {
+          else if (
+            overflow ||
+            isRecoverableLength(
+              event.message,
+              input.restricted ? Math.min(model.maxTokens, observerOutputTokens) : model.maxTokens,
+            )
+          ) {
             settings.applyOverrides({ compaction: { keepRecentTokens: 0 } });
           }
           if (
@@ -1452,7 +1493,9 @@ export function createPiAgent(options: {
                 fallback?.describe(event.message) ??
                 `${event.message.provider} / ${event.message.model}: ${event.message.errorMessage?.trim() || 'The provider gave no reason.'}`,
               ...(overflow ? { contextExhausted: true } : {}),
-              failure: modelFailure(event.message.errorMessage ?? '', overflow),
+              failure:
+                (fallback?.requestFacts(event.message) ?? connection?.requestFacts?.(event.message))
+                  ?.failure ?? modelFailure(event.message.errorMessage ?? '', overflow),
             });
           if (event.message.stopReason === 'stop') {
             const blocks = event.message.content.filter((item) => item.type === 'text');
@@ -1525,6 +1568,8 @@ export function createPiAgent(options: {
                 triggerTurn: true,
               });
             else await session.prompt(text, { images, expandPromptTemplates: false });
+          } catch (error) {
+            throw modelRequestError(error);
           } finally {
             settings.applyOverrides({ compaction: budget.compaction, retry });
             if (dropFailedInput(manager)) session.refreshContext();
