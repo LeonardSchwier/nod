@@ -131,6 +131,7 @@ export interface RuntimeContext {
   connectedApps?: ConnectedApp[];
   localFiles?: boolean;
   computerUse?: boolean;
+  computerUseOff?: boolean;
   mcpServers?: ConnectedMcpServer[];
   currentMessageId?: string;
   automatic?: boolean;
@@ -182,6 +183,8 @@ export interface RuntimeContext {
     messageId?: string | null;
   };
   tasks?: import('../shared/contracts.ts').Task[];
+  bot?: { id: string; uid: number; name: string; job: string; instructions: string };
+  bots?: Array<{ id: string; name: string; job: string }>;
   workspacePath: string;
   signal: AbortSignal;
   attachments: Array<{
@@ -435,7 +438,8 @@ export interface ModelFailure {
     | 'quota_exhausted'
     | 'context_too_large'
     | 'output_limit'
-    | 'invalid_tool_calls';
+    | 'invalid_tool_calls'
+    | 'preparation_limit';
   status?: number;
 }
 export class ModelRequestError extends Error {
@@ -443,6 +447,7 @@ export class ModelRequestError extends Error {
 }
 export class ContextLimitError extends ModelRequestError {}
 export class OutputLimitError extends Error {}
+export class PreparationLimitError extends Error {}
 export class ToolFailureError extends Error {}
 export class InvalidToolCallsError extends ToolFailureError {}
 export const messageFailures = [
@@ -460,7 +465,9 @@ export class MessageRejectedError extends Error {
     this.reason = reason;
   }
 }
-export function modelOutputFailure(error: unknown): ModelFailure['kind'] | undefined {
+export function modelOutputFailure(
+  error: unknown,
+): 'output_limit' | 'invalid_tool_calls' | undefined {
   if (error instanceof OutputLimitError) return 'output_limit';
   if (error instanceof InvalidToolCallsError) return 'invalid_tool_calls';
 }
